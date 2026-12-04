@@ -2,7 +2,7 @@
 <feed xmlns="http://www.w3.org/2005/Atom">
     <id>https://azu.github.io/github-advisory-database-rss/rust.rss</id>
     <title>Security Advisory for Rust crates</title>
-    <updated>2026-12-04T15:29:44.482Z</updated>
+    <updated>2026-12-04T22:51:56.104Z</updated>
     <generator>github-advisory-database-rss</generator>
     <link rel="alternate" href="https://github.com/advisories?query=type%3Areviewed+ecosystem%3Arust"/>
     <subtitle>Security Advisory for Rust crates on GitHub</subtitle>
@@ -11,6 +11,204 @@
     <category term="HIGH"/>
     <category term="MODERATE"/>
     <category term="LOW"/>
+    <entry>
+        <title type="html"><![CDATA[[gotatun] GotaTun: Oversized UDP datagram can stop default Windows Device reception]]></title>
+        <id>https://github.com/advisories/GHSA-fc57-wfhg-7c2w</id>
+        <link href="https://github.com/advisories/GHSA-fc57-wfhg-7c2w"/>
+        <updated>2026-12-04T22:09:26.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p>An unauthenticated sender able to deliver a UDP datagram larger than 4096 bytes to a Windows Device using the built-in transport without <code>windows-gro</code> can stop inbound processing for all peers on that Device. Source inspection indicates that the outage lasts until the application rebuilds the connection. A native Windows loopback test reproduced the receive error.</p>
+<h3 id="details">Details</h3>
+<p>In GotaTun 0.9.2, <code>Connection::set_up</code> in <code>gotatun/src/device/mod.rs</code> passes the default 4096-byte <code>PacketBufPool</code> to <code>BufferedUdpReceive</code>. The non-GRO receiver in <code>gotatun/src/udp/socket/windows.rs</code> receives directly into that buffer.</p>
+<p>Locked Mio 1.1.1 documents <code>WSAEMSGSIZE</code> when a Windows datagram exceeds the receive buffer, and its source preserves the error. Locked Tokio 1.50.0 retries <code>WouldBlock</code> but propagates other errors. GotaTun's default <code>UdpRecv::recv_many_from</code> propagates this error to <code>BufferedUdpReceive::new</code> in <code>gotatun/src/udp/buffer.rs</code>, which returns from its producer task. Once queued packets drain, the closed channel becomes a consumer error.</p>
+<p><code>DeviceState::handle_incoming</code> ends its receive loop and returns <code>Ok(())</code>, before the offending input reaches packet verification. That successful exit bypasses fatal-error registration and does not restart reception.</p>
+<p>The optional <code>windows-gro</code> Device path uses a 65535-byte batch buffer. Linux uses a different receive implementation. Network filtering can prevent delivery. The affected production paths are unchanged between the v0.9.2 tag and the reviewed revision. Earlier affected versions and a fixed release have not been established.</p>
+<h3 id="proposed-fix">Proposed fix</h3>
+<p>The proposed patch is included below for private review. It discards datagrams that produce <code>WSAEMSGSIZE</code> and continues receiving, yielding between retries. Both direct Windows receive methods share this handling. The existing receive-buffer size and source-address mapping are preserved; the optional GRO batch path is unchanged.</p>
+<p>The patch changes only <code>gotatun/src/udp/socket/windows.rs</code>. Other receive errors continue to propagate as before.</p>
+<h3 id="patch-validation">Patch validation</h3>
+<p>On Windows, an oversized UDP datagram can make the first receive call return <code>WSAEMSGSIZE</code> (10040). The socket remains usable, but the buffered receive worker exits on that error, interrupting packet delivery to its consumer. Native Windows 11 loopback tests reproduced this behavior and confirmed that the patch allows the next packet to be received.</p>
+<p>An additional test on native Windows 11 exercised two peered GotaTun Devices with real loopback UDP sockets and in-process TUN channels. Baseline traffic succeeded in both builds. After a single 8192-byte datagram was sent to one Device’s UDP port, the unpatched build failed to deliver a subsequent packet to that Device within five seconds. With only the Windows receive patch applied, traffic continued in both directions. This covers the Device data path; a VPN product and recovery by rebuilding the Device were not tested.</p>
+<h3 id="source-reference">Source reference</h3>
+<p>Repository: <code>mullvad/gotatun</code>
+Reviewed revision: <code>3e25b63e197d2754f7ca37d55faf1980e033b80a</code></p>
+<ul>
+<li><code>gotatun/src/udp/socket/windows.rs:166–176</code> — Windows receive error</li>
+<li><code>gotatun/src/device/mod.rs:179–197</code> — Device receiver setup</li>
+<li><code>gotatun/src/packet/pool.rs:20–25</code> — default buffer size</li>
+<li><code>gotatun/src/udp/mod.rs:84–96</code> — default batch receive</li>
+<li><code>gotatun/src/udp/buffer.rs:135–147</code> — producer termination</li>
+<li><code>gotatun/src/udp/buffer.rs:171–178</code> — closed-channel error</li>
+<li><code>gotatun/src/device/mod.rs:626–639</code> — receive before verification</li>
+<li><code>gotatun/src/device/mod.rs:752–757</code> — successful task exit</li>
+<li><code>gotatun/tests/udp_oversized_datagram.rs:24–33</code> — Windows coverage excluded</li>
+</ul>
+<details>
+<summary>Proposed patch</summary>
+
+<pre><code class="language-diff">diff --git a/gotatun/src/udp/socket/windows.rs b/gotatun/src/udp/socket/windows.rs
+index c031d67..9170003 100644
+--- a/gotatun/src/udp/socket/windows.rs
++++ b/gotatun/src/udp/socket/windows.rs
+@@ -163,16 +163,32 @@ impl UdpSend for super::UdpSocket {
+     }
+ }
+ 
++impl super::UdpSocket {
++    async fn recv_datagram(&amp;self, pool: &amp;mut PacketBufPool) -&gt; io::Result&lt;(Packet, SocketAddr)&gt; {
++        let mut buf = pool.get();
++        loop {
++            match self.socket().recv_from(&amp;mut buf).await {
++                Ok((n, src)) =&gt; {
++                    buf.truncate(n);
++                    return Ok((buf, self.map_src(src)));
++                }
++                // Winsock discards the remainder of an oversized datagram. The socket
++                // remains usable; never pass its truncated contents to the protocol.
++                Err(err) if err.raw_os_error() == Some(WinSock::WSAEMSGSIZE) =&gt; {
++                    tokio::task::yield_now().await;
++                }
++                Err(err) =&gt; return Err(err),
++            }
++        }
++    }
++}
++
+ #[cfg(not(feature = "windows-gro"))]
+ impl UdpRecv for super::UdpSocket {
+     type RecvManyBuf = ();
+ 
+     async fn recv_from(&amp;mut self, pool: &amp;mut PacketBufPool) -&gt; io::Result&lt;(Packet, SocketAddr)&gt; {
+-        let mut buf = pool.get();
+-        let (n, src) = self.socket().recv_from(&amp;mut buf).await?;
+-        buf.truncate(n);
+-        let src = self.map_src(src);
+-        Ok((buf, src))
++        self.recv_datagram(pool).await
+     }
+ }
+ 
+@@ -210,11 +226,7 @@ mod gro {
+             &amp;mut self,
+             pool: &amp;mut PacketBufPool,
+         ) -&gt; io::Result&lt;(Packet, SocketAddr)&gt; {
+-            let mut buf = pool.get();
+-            let (n, src) = self.socket().recv_from(&amp;mut buf).await?;
+-            buf.truncate(n);
+-            let src = self.map_src(src);
+-            Ok((buf, src))
++            self.recv_datagram(pool).await
+         }
+ 
+         async fn recv_many_from(
+</code></pre>
+</details>
+
+<h3 id="proof-of-concept">Proof of concept</h3>
+<p>A loopback-only test on native Windows 11 sent an 8192-byte UDP datagram followed by a short marker to a 4096-byte receive buffer. On the unpatched direct path, the first receive returned <code>WSAEMSGSIZE</code> (10040); a second receive still obtained the queued marker. In the buffered path, the producer exited on the first error, and the marker never reached the consumer. With the patch, the first direct receive and buffered consumer received complete markers.</p>
+<h3 id="impact">Impact</h3>
+<p>Proposed High severity: persistent loss of inbound handshakes and data for every peer on the affected Device, conditional on delivery and the source-derived Windows behavior. This is not a claim of process-wide failure, code execution, decryption, or key disclosure. Application-driven rebuilding can restore service. The scope is the library configuration described above; exposure of any particular deployed VPN product has not been established.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/mullvad/gotatun/security/advisories/GHSA-fc57-wfhg-7c2w">https://github.com/mullvad/gotatun/security/advisories/GHSA-fc57-wfhg-7c2w</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-144412">https://nvd.nist.gov/vuln/detail/CVE-2026-144412</a></li>
+<li><a href="https://github.com/mullvad/gotatun/pull/200">https://github.com/mullvad/gotatun/pull/200</a></li>
+<li><a href="https://github.com/mullvad/gotatun/commit/891e2137bb4b42e50b6af59dfffe51de6494f55c">https://github.com/mullvad/gotatun/commit/891e2137bb4b42e50b6af59dfffe51de6494f55c</a></li>
+<li><a href="https://github.com/mullvad/gotatun/releases/tag/v0.10.0">https://github.com/mullvad/gotatun/releases/tag/v0.10.0</a></li>
+<li><a href="https://github.com/advisories/GHSA-fc57-wfhg-7c2w">https://github.com/advisories/GHSA-fc57-wfhg-7c2w</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-fc57-wfhg-7c2w</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-04T22:09:24.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[fulgur] Fulgur is vulnerable to denial of service via unbounded CSS counters() expansion]]></title>
+        <id>https://github.com/advisories/GHSA-395p-pj7r-jm42</id>
+        <link href="https://github.com/advisories/GHSA-395p-pj7r-jm42"/>
+        <updated>2026-12-04T21:13:49.000Z</updated>
+        <content type="html"><![CDATA[<p><code>fulgur</code> converts untrusted HTML/CSS into PDF, commonly on a server that processes input supplied by many tenants. In versions from 0.15.0 up to (but not including) the patched release, resolving the CSS <code>counters(name, sep)</code> function in generated content was bounded neither in the size of a single expansion nor in the aggregate work across an element tree.</p>
+<p>A CSS counter chain grows by one entry per <code>counter-reset</code>, and per CSS Lists 3 §4.4 a reset is scoped to the originating element, its descendants, and its following siblings — so among N sibling elements the i-th element's active chain has about <code>i</code> entries. <code>counters(name, sep)</code> joins that chain with an attacker-controlled separator string, and each matching element emits its own resolved copy. A document such as:</p>
+<pre><code class="language-html">&lt;style&gt;
+  div { counter-reset: x }
+  div::before { content: counters(x, "……long separator……") }
+&lt;/style&gt;
+&lt;div&gt;&lt;/div&gt;  &lt;!-- repeated many times --&gt;
+</code></pre>
+<p>therefore expands to roughly <code>separator_len × N² / 2</code> bytes of generated content from a few kilobytes of input — a super-linear amplification. The same <code>counters()</code> resolution feeds three sinks: the generated CSS injected for <code>::before</code> / <code>::after</code>, the PDF outline built from <code>bookmark-label</code>, and the per-node counter-state snapshots retained during resolution (the last is an O(N²) <strong>memory</strong> sink even when it produces no visible output). An attacker able to submit HTML/CSS to a fulgur-based conversion service can trigger CPU and memory exhaustion with a trivially small payload, denying service to the host and any co-tenants.</p>
+<h2 id="patches">Patches</h2>
+<p>Fixed in <strong>0.27.0</strong>. Each single <code>counters()</code> expansion is capped
+(<code>MAX_COUNTER_CHAIN_BYTES</code>), and the aggregate of each sink — the generated CSS
+(<code>MAX_GENERATED_CSS_BYTES</code>), the outline labels (<code>MAX_OUTLINE_LABEL_BYTES</code>), and
+the retained per-node counter snapshots (<code>MAX_COUNTER_SNAPSHOT_ENTRIES</code>) — is
+separately bounded, so a crafted document can no longer amplify a small input                                 into unbounded output or memory. The caps are far above any realistic document.</p>
+<h2 id="workarounds">Workarounds</h2>
+<p>Upgrade to 0.27.0 or later. If upgrading is not immediately possible, validate or constrain untrusted CSS (in particular <code>counter-reset</code> on many sibling elements combined with a long <code>counters()</code> separator) before passing HTML to fulgur.</p>
+<h2 id="attack-vector-rationale">Attack Vector rationale</h2>
+<p><code>fulgur</code> performs no network I/O of its own; it renders HTML/CSS handed to it by the embedding application. This advisory scores the crate independent of any specific adopting program, so per the CVSS v3.1 User Guide §3.7 (scoring library vulnerabilities related to incoming data) the Attack Vector is assessed as <strong>Network</strong> for the reasonable worst-case deployment — a network-facing service that renders untrusted, attacker-supplied HTML without user interaction. A concrete system that receives the HTML in one component and passes it to fulgur in a separate component may assess a lower environmental Attack Vector (Local, per §3.10).</p>
+<h2 id="resources">Resources</h2>
+<ul>
+<li>Fixed in release: <a href="https://github.com/fulgur-rs/fulgur/releases/tag/v0.27.0">https://github.com/fulgur-rs/fulgur/releases/tag/v0.27.0</a></li>
+</ul>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/fulgur-rs/fulgur/security/advisories/GHSA-395p-pj7r-jm42">https://github.com/fulgur-rs/fulgur/security/advisories/GHSA-395p-pj7r-jm42</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-68538">https://nvd.nist.gov/vuln/detail/CVE-2026-68538</a></li>
+<li><a href="https://github.com/fulgur-rs/fulgur/commit/ebc75691ad368f1c1a211543313b04da2af466d6">https://github.com/fulgur-rs/fulgur/commit/ebc75691ad368f1c1a211543313b04da2af466d6</a></li>
+<li><a href="https://github.com/fulgur-rs/fulgur/releases/tag/v0.27.0">https://github.com/fulgur-rs/fulgur/releases/tag/v0.27.0</a></li>
+<li><a href="https://github.com/advisories/GHSA-395p-pj7r-jm42">https://github.com/advisories/GHSA-395p-pj7r-jm42</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-395p-pj7r-jm42</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-04T21:13:48.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[rsa] Marvin Attack: potential key recovery through timing sidechannels]]></title>
+        <id>https://github.com/advisories/GHSA-c38w-74pg-36hr</id>
+        <link href="https://github.com/advisories/GHSA-c38w-74pg-36hr"/>
+        <updated>2026-12-04T16:58:59.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="impact">Impact</h3>
+<p>Due to a non-constant-time implementation, information about the private key is leaked through timing information which is observable over the network. An attacker may be able to use that information to recover the key.</p>
+<h3 id="patches">Patches</h3>
+<p>No patch is yet available, however work is underway to migrate to a fully constant-time implementation.</p>
+<h3 id="workarounds">Workarounds</h3>
+<p>The only currently available workaround is to avoid using the <code>rsa</code> crate in settings where attackers are able to observe timing information, e.g. local use on a non-compromised computer is fine.</p>
+<h3 id="references">References</h3>
+<p>This vulnerability was discovered as part of the "Marvin Attack", which revealed several implementations of RSA including OpenSSL had not properly mitigated timing sidechannel attacks.</p>
+<ul>
+<li><a href="https://rustsec.org/advisories/RUSTSEC-2023-0071.html">https://rustsec.org/advisories/RUSTSEC-2023-0071.html</a></li>
+<li><a href="https://people.redhat.com/~hkario/marvin/">https://people.redhat.com/~hkario/marvin/</a></li>
+<li><a href="https://github.com/RustCrypto/RSA/issues/19">https://github.com/RustCrypto/RSA/issues/19</a></li>
+</ul>
+<h3 id="references-1">References</h3>
+<ul>
+<li><a href="https://github.com/RustCrypto/RSA/security/advisories/GHSA-c38w-74pg-36hr">https://github.com/RustCrypto/RSA/security/advisories/GHSA-c38w-74pg-36hr</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2023-49092">https://nvd.nist.gov/vuln/detail/CVE-2023-49092</a></li>
+<li><a href="https://github.com/RustCrypto/RSA/issues/19#issuecomment-1822995643">https://github.com/RustCrypto/RSA/issues/19#issuecomment-1822995643</a></li>
+<li><a href="https://rustsec.org/advisories/RUSTSEC-2023-0071.html">https://rustsec.org/advisories/RUSTSEC-2023-0071.html</a></li>
+<li><a href="https://github.com/RustCrypto/RSA/issues/626">https://github.com/RustCrypto/RSA/issues/626</a></li>
+<li><a href="https://github.com/RustCrypto/RSA/pull/680">https://github.com/RustCrypto/RSA/pull/680</a></li>
+<li><a href="https://github.com/RustCrypto/RSA/pull/702">https://github.com/RustCrypto/RSA/pull/702</a></li>
+<li><a href="https://github.com/advisories/GHSA-c38w-74pg-36hr">https://github.com/advisories/GHSA-c38w-74pg-36hr</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-c38w-74pg-36hr</uri>
+        </author>
+        <category label="severity" term="MODERATE"/>
+        <published>2023-11-28T23:28:27.000Z</published>
+    </entry>
     <entry>
         <title type="html"><![CDATA[[bcrypt] bcrypt: Non-ASCII hash input can cause verification panic]]></title>
         <id>https://github.com/advisories/GHSA-xj2x-f8qw-37mr</id>
@@ -921,225 +1119,5 @@ GET /bookmark?url=http://169.254.169.254/latest/meta-data/&amp;name=x # IMDSv1 c
         </author>
         <category label="severity" term="HIGH"/>
         <published>2026-11-18T20:42:50.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[atomic-server] Atomic Server: Unauthenticated `/setup` invite grants write access to the entire Drive]]></title>
-        <id>https://github.com/advisories/GHSA-pfwx-xjp4-qxcj</id>
-        <link href="https://github.com/advisories/GHSA-pfwx-xjp4-qxcj"/>
-        <updated>2026-11-18T20:42:35.000Z</updated>
-        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
-<p>atomic-server provisions a well-known invite at <code>{server}/setup</code> with <code>write = true</code>, <code>target</code> = the Drive root, and <code>usagesLeft = 1</code>. Invite redemption <strong>ignores the redeemer's identity</strong> (<code>for_agent: _</code> in <code>server/src/plugins/invite.rs:22</code>), so possession of the URL is the only requirement. An <strong>unauthenticated</strong> attacker who sends <code>GET /setup?public-key=&lt;attacker_key&gt;</code> has the server create a new Agent and grant it <strong>write access to the entire Drive</strong>. On a freshly deployed (not-yet-claimed) instance this is a full server takeover with no credentials.</p>
-<h2 id="severity">Severity</h2>
-<p><strong>Critical — CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (9.8).</strong> No authentication required; grants attacker-controlled write over all resources in the Drive.</p>
-<h2 id="affected-component">Affected component</h2>
-<ul>
-<li><code>server/src/appstate.rs</code> — creates the <code>/setup</code> invite targeting the Drive root with <code>write=true</code>, <code>usagesLeft=1</code>.</li>
-<li><code>server/src/plugins/invite.rs:14-173</code> — <code>construct_invite_redirect</code> destructures <code>for_agent: _</code> (redeemer identity discarded); <code>?public-key=</code> → <code>Agent::new_from_public_key</code> → <code>add_rights(agent, target, write=true)</code>.</li>
-</ul>
-<h2 id="steps-to-reproduce">Steps to Reproduce</h2>
-<p>Environment: <code>joepmeneer/atomic-server:develop</code> in Docker, <code>http://localhost:9883</code>, fresh store. No auth headers are used.</p>
-<ol>
-<li><p>Confirm the invite is live — <code>GET /setup</code> (Accept: <code>application/ad+json</code>) shows <code>invite/write = true</code>, <code>invite/target = http://localhost:9883</code> (Drive root), <code>usagesLeft = 1</code>.</p>
-</li>
-<li><p>Redeem it anonymously with an attacker-generated ed25519 public key:</p>
-</li>
-</ol>
-<pre><code class="language-http">GET /setup?public-key=q2UkizMX0Go4mHwW2BXepqkzpP5FHlagEft8M32t0EM%3D HTTP/1.1
-Host: localhost:9883
-Accept: application/ad+json
-</code></pre>
-<p>Response <code>200 OK</code> returns a <code>Redirect</code> confirming the new agent:</p>
-<pre><code class="language-json">{
-  "https://atomicdata.dev/properties/invite/redirectAgent":
-      "http://localhost:9883/agents/q2UkizMX0Go4mHwW2BXepqkzpP5FHlagEft8M32t0EM=",
-  "https://atomicdata.dev/properties/isA": ["https://atomicdata.dev/classes/Redirect"]
-}
-</code></pre>
-<ol start="3">
-<li><code>GET /</code> shows the attacker is now in the Drive's <code>write</code> array:</li>
-</ol>
-<pre><code class="language-json">"https://atomicdata.dev/properties/write": [
-  "http://localhost:9883/agents/+/KwsAmyzc7S/...",                        // legit root
-  "http://localhost:9883/agents/q2UkizMX0Go4mHwW2BXepqkzpP5FHlagEft8M32t0EM="  // ATTACKER
-]
-</code></pre>
-<ol start="4">
-<li>The attacker signs a normal Commit (ed25519 over the JCS-canonical commit) and <code>POST /commit</code> (200) — the Drive root was successfully edited. Write access proven.</li>
-</ol>
-<p><strong>Expected:</strong> <code>/setup</code> must require operator authentication / a one-time secret.
-<strong>Actual:</strong> Any unauthenticated client on the network redeems it and gains Drive-wide write.</p>
-<h2 id="impact">Impact</h2>
-<p>Unauthenticated write to the entire Drive: read/modify/delete any resource, create/alter Agents, reconfigure permissions. This is a complete takeover on a fresh deployment. (It also serves as the entry point of a larger chain: with write access, an attacker can read the server root private key and impersonate root — reported separately.)</p>
-<h2 id="remediation">Remediation</h2>
-<ul>
-<li>Require a one-time secret (printed to stdout at startup) or operator authentication to redeem <code>/setup</code>.</li>
-<li>Invalidate <code>/setup</code> after first use with an <strong>atomic</strong> <code>usagesLeft</code> decrement (sled transaction) — the current read-check-decrement is a TOCTOU that allows a single-use invite to be redeemed multiple times concurrently.</li>
-<li>Fix the inverted invite-expiry check in <code>invite.rs</code> (<code>if expires &gt; now { reject }</code> is backwards, so expired invites remain redeemable and valid ones are rejected).</li>
-</ul>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/ontola/atomic-server/security/advisories/GHSA-pfwx-xjp4-qxcj">https://github.com/ontola/atomic-server/security/advisories/GHSA-pfwx-xjp4-qxcj</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-69157">https://nvd.nist.gov/vuln/detail/CVE-2026-69157</a></li>
-<li><a href="https://github.com/ontola/atomic-server/commit/98517d8921c78bd9b728a2459378c184ebf8a969">https://github.com/ontola/atomic-server/commit/98517d8921c78bd9b728a2459378c184ebf8a969</a></li>
-<li><a href="https://github.com/advisories/GHSA-pfwx-xjp4-qxcj">https://github.com/advisories/GHSA-pfwx-xjp4-qxcj</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-pfwx-xjp4-qxcj</uri>
-        </author>
-        <category label="severity" term="CRITICAL"/>
-        <published>2026-11-18T20:42:33.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[atomic-server] Atomic Server: Arbitrary file read via user-controlled `internalId` in the `/download` handler (leaks root agent private key)]]></title>
-        <id>https://github.com/advisories/GHSA-8vc4-8hjq-988p</id>
-        <link href="https://github.com/advisories/GHSA-8vc4-8hjq-988p"/>
-        <updated>2026-11-18T20:42:16.000Z</updated>
-        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
-<p>The Commit apply path enforces <strong>no allowlist of writable properties</strong>, so any authenticated Agent can set the <code>internalId</code> string (datatype <code>string</code>, no character validation) on a resource it owns. The <code>/download</code> handler then uses that value <strong>verbatim</strong> as a filesystem path — <code>file_path.push(internal_id); NamedFile::open(file_path)</code> — with <strong>no sanitization and no containment check</strong> (<code>server/src/handlers/download.rs:56-65</code>). By setting <code>internalId</code> to a traversal path (<code>../../../../etc/passwd</code>) or an absolute path (<code>PathBuf::push</code> of an absolute path replaces the buffer), an attacker reads <strong>any file on the host</strong>. The highest-value target is the server config file storing the <strong>root agent private key</strong>, which yields full server compromise. Only the <em>upload</em> path sanitizes filenames (<code>sanitize_filename</code>); the <em>download</em> path trusts the stored value. The handler also never checks that the resource is a <code>File</code>.</p>
-<h2 id="affected-component">Affected component</h2>
-<ul>
-<li><code>server/src/handlers/download.rs:56-65</code> — <code>file_path.push(internal_id)</code> + <code>NamedFile::open</code>, no sanitization, no <code>File</code>-class check.</li>
-<li><code>lib/src/commit.rs</code> (<code>apply_changes</code>) — sets any property; no server-managed-property denylist.</li>
-</ul>
-<h2 id="steps-to-reproduce">Steps to Reproduce</h2>
-<p>Environment: <code>joepmeneer/atomic-server:develop</code>, <code>http://localhost:9883</code>. Attacker is any Agent with write on a parent (self-signup, or via the <code>/setup</code> issue reported separately).</p>
-<ol>
-<li>Create a resource and set <code>internalId</code> to a traversal path — sign the Commit and <code>POST /commit</code> (200):</li>
-</ol>
-<pre><code>subject = http://localhost:9883/pwnfile
-set = {
-  "https://atomicdata.dev/properties/parent": "http://localhost:9883",
-  "https://atomicdata.dev/properties/internalId": "../../../../../../../../etc/passwd"
-}
-</code></pre>
-<ol start="2">
-<li>Download it. The auth signature is over the <strong>resolved subject</strong> (the server strips the <code>/download</code> prefix → <code>http://localhost:9883/pwnfile</code>):</li>
-</ol>
-<pre><code class="language-http">GET /download/pwnfile HTTP/1.1
-Host: localhost:9883
-x-atomic-public-key: &lt;pubkey&gt;
-x-atomic-agent: http://localhost:9883/agents/&lt;pubkey&gt;
-x-atomic-timestamp: &lt;ms&gt;
-x-atomic-signature: &lt;ed25519("http://localhost:9883/pwnfile &lt;ms&gt;")&gt;
-</code></pre>
-<p>Response <code>200 OK</code> returns the host <code>/etc/passwd</code>:</p>
-<pre><code>root:x:0:0:root:/root:/bin/sh
-bin:x:1:1:bin:/bin:/sbin/nologin
-daemon:x:2:2:daemon:/sbin:/sbin/nologin
-...
-</code></pre>
-<ol start="3">
-<li>Escalate — set <code>internalId = /atomic-storage/config/config.toml</code> (absolute path) and download again:</li>
-</ol>
-<pre><code class="language-toml">server      = "http://localhost:9883"
-agent       = "http://localhost:9883/agents/+/KwsAmyzc7S/..."
-private_key = "REDACTED-ROOT-ED25519-PRIVATE-KEY"   # server root agent key
-</code></pre>
-<ol start="4">
-<li>Using the stolen key, the attacker signs a Commit with <code>signer = &lt;root agent&gt;</code> → <code>POST /commit</code> (200) edits data <strong>as root</strong>. Full compromise.</li>
-</ol>
-<p><strong>Expected:</strong> <code>internalId</code> treated as a server-managed property and/or <code>/download</code> canonicalizes and confines the path to <code>uploads_path</code>.
-<strong>Actual:</strong> Arbitrary host file read, including the root private key.</p>
-<h2 id="impact">Impact</h2>
-<p>Arbitrary file read as the server process: <code>/etc/passwd</code>, env, TLS keys, the sled DB, K8s service-account tokens, and the <strong>root agent private key</strong> → root impersonation → full read/write/delete of all data. Only a standard account is needed.</p>
-<h2 id="remediation">Remediation</h2>
-<ul>
-<li>In <code>download.rs</code>: <code>sanitize_filename(internal_id)</code>, then <code>canonicalize</code> and assert the resolved path stays within <code>uploads_path</code> before opening; verify the resource is a <code>File</code>.</li>
-<li>Add a server-managed-property denylist (<code>internalId</code>, rights arrays, etc.) in <code>lib/src/commit.rs</code> so clients cannot set them.</li>
-</ul>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/ontola/atomic-server/security/advisories/GHSA-8vc4-8hjq-988p">https://github.com/ontola/atomic-server/security/advisories/GHSA-8vc4-8hjq-988p</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-69156">https://nvd.nist.gov/vuln/detail/CVE-2026-69156</a></li>
-<li><a href="https://github.com/ontola/atomic-server/commit/59d067c797c946b839c9101fedff4c40171c0c61">https://github.com/ontola/atomic-server/commit/59d067c797c946b839c9101fedff4c40171c0c61</a></li>
-<li><a href="https://github.com/ontola/atomic-server/releases/tag/v0.40.3">https://github.com/ontola/atomic-server/releases/tag/v0.40.3</a></li>
-<li><a href="https://github.com/advisories/GHSA-8vc4-8hjq-988p">https://github.com/advisories/GHSA-8vc4-8hjq-988p</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-8vc4-8hjq-988p</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-11-18T20:42:15.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[atomic-server] Atomic Server: Stored XSS via uploaded files served inline (same-origin) on `/download` → account takeover]]></title>
-        <id>https://github.com/advisories/GHSA-x277-3wcg-g9r2</id>
-        <link href="https://github.com/advisories/GHSA-x277-3wcg-g9r2"/>
-        <updated>2026-11-18T20:41:47.000Z</updated>
-        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
-<p>Files uploaded via <code>POST /upload</code> are served back by <code>GET /download/{path}</code> using <code>actix_files::NamedFile</code>. For <code>text/html</code> and <code>image/svg+xml</code>, actix-files (0.6.6) sets <code>Content-Disposition: inline</code>, so the browser <strong>renders</strong> the file instead of downloading it. The <code>/download</code> route sets <strong>no <code>Content-Security-Policy</code>, no <code>X-Content-Type-Options: nosniff</code>, and no forced <code>attachment</code></strong> (CSP exists only on the SPA route), and files are served from the <strong>same origin</strong> as the app UI. An authenticated Agent uploads <code>evil.html</code> containing <code>&lt;script&gt;</code>; when a victim opens the link, the script executes in the app origin. Because the <code>atomic_session</code> cookie is set via <code>document.cookie</code> (not HttpOnly) and the Agent's Ed25519 private key is stored in same-origin IndexedDB (<code>browser/data-browser/src/helpers/agentStorage.ts</code>), the script exfiltrates the private key → <strong>permanent account takeover</strong>.</p>
-<h2 id="affected-component">Affected component</h2>
-<ul>
-<li><code>server/src/handlers/upload.rs</code> — stores the file; mimetype guessed from extension.</li>
-<li><code>server/src/handlers/download.rs:65</code> — <code>NamedFile::open(...).into_response(req)</code> with no CSP/nosniff/attachment; CSP is only set in <code>server/src/handlers/single_page_app.rs</code>.</li>
-</ul>
-<h2 id="steps-to-reproduce">Steps to Reproduce</h2>
-<p>Environment: <code>joepmeneer/atomic-server:develop</code>, <code>http://localhost:9883</code>. Attacker is any Agent with write on a folder.</p>
-<ol>
-<li>Upload an HTML file (multipart, with signed auth headers):</li>
-</ol>
-<pre><code class="language-http">POST /upload?parent=http://localhost:9883 HTTP/1.1
-Host: localhost:9883
-x-atomic-public-key: &lt;pubkey&gt;
-x-atomic-agent: http://localhost:9883/agents/&lt;pubkey&gt;
-x-atomic-timestamp: &lt;ms&gt;
-x-atomic-signature: &lt;ed25519("http://localhost:9883/upload?parent=http://localhost:9883 &lt;ms&gt;")&gt;
-Content-Type: multipart/form-data; boundary=----poc
-
-------poc
-Content-Disposition: form-data; name="assets"; filename="xss.html"
-Content-Type: text/html
-
-&lt;html&gt;&lt;body&gt;&lt;script&gt;alert(document.domain)&lt;/script&gt;STORED-XSS-PROOF&lt;/body&gt;&lt;/html&gt;
-------poc--
-</code></pre>
-<p>Response <code>200</code> returns a <code>downloadURL</code>, e.g. <code>http://localhost:9883/download/files/&lt;ts&gt;-xss.html</code>.</p>
-<ol start="2">
-<li>Inspect how the server serves it:</li>
-</ol>
-<pre><code>$ curl -D - http://localhost:9883/download/files/&lt;ts&gt;-xss.html
-HTTP/1.1 200 OK
-content-type: text/html; charset=utf-8
-content-disposition: inline; filename="&lt;ts&gt;-xss.html"
-# (no Content-Security-Policy, no X-Content-Type-Options)
-</code></pre>
-<p><code>text/html</code> + <code>inline</code> + no CSP/nosniff + same origin → the browser executes the uploaded HTML/JS in the app origin. <code>image/svg+xml</code> behaves identically.</p>
-<ol start="3">
-<li>The attacker sends the link to a victim. On open, the script runs same-origin and reads <code>document.cookie</code> (session is not HttpOnly) and the Ed25519 private key from IndexedDB → signs Commits as the victim indefinitely.</li>
-</ol>
-<p><strong>Expected:</strong> user files served with <code>Content-Disposition: attachment</code> + <code>nosniff</code>, or from an isolated origin.
-<strong>Actual:</strong> served <code>inline</code>, <code>text/html</code>, same origin, no CSP/nosniff → stored XSS executes.</p>
-<p><em>(Confirmed at the HTTP layer in the lab: content-type, disposition, missing CSP/nosniff, same origin, and the intact <code>&lt;script&gt;</code> body. In-browser execution and IndexedDB key theft follow directly from these response headers.)</em></p>
-<h2 id="impact">Impact</h2>
-<p>Stored XSS in the app origin → theft of the victim's session cookie (not HttpOnly) and Ed25519 private key from IndexedDB → permanent account takeover (not limited by the 10-second token window). If the victim is an admin/root Agent, this is server takeover.</p>
-<h2 id="remediation">Remediation</h2>
-<ul>
-<li>On <code>/download</code>, force <code>Content-Disposition: attachment</code> for user files, add <code>X-Content-Type-Options: nosniff</code>, and a <code>sandbox</code> CSP.</li>
-<li>Serve user-uploaded files from a separate origin/subdomain.</li>
-<li>Set <code>HttpOnly</code> + <code>Secure</code> on the session cookie; do not persist the private key in JS-readable storage.</li>
-</ul>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/ontola/atomic-server/security/advisories/GHSA-x277-3wcg-g9r2">https://github.com/ontola/atomic-server/security/advisories/GHSA-x277-3wcg-g9r2</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-69155">https://nvd.nist.gov/vuln/detail/CVE-2026-69155</a></li>
-<li><a href="https://github.com/ontola/atomic-server/commit/457c1dc9af4cd00d2aec89720718e504a49f392d">https://github.com/ontola/atomic-server/commit/457c1dc9af4cd00d2aec89720718e504a49f392d</a></li>
-<li><a href="https://github.com/ontola/atomic-server/commit/8a8badfd3099765e62ccf6f92dc78a408a11106f">https://github.com/ontola/atomic-server/commit/8a8badfd3099765e62ccf6f92dc78a408a11106f</a></li>
-<li><a href="https://github.com/ontola/atomic-server/releases/tag/v0.40.3">https://github.com/ontola/atomic-server/releases/tag/v0.40.3</a></li>
-<li><a href="https://github.com/advisories/GHSA-x277-3wcg-g9r2">https://github.com/advisories/GHSA-x277-3wcg-g9r2</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-x277-3wcg-g9r2</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-11-18T20:41:46.000Z</published>
     </entry>
 </feed>
