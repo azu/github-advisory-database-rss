@@ -2,7 +2,7 @@
 <feed xmlns="http://www.w3.org/2005/Atom">
     <id>https://azu.github.io/github-advisory-database-rss/composer.rss</id>
     <title>Security Advisory for PHP packages hosted at packagist.org</title>
-    <updated>2026-12-09T22:53:40.256Z</updated>
+    <updated>2026-12-10T10:56:09.210Z</updated>
     <generator>github-advisory-database-rss</generator>
     <link rel="alternate" href="https://github.com/advisories?query=type%3Areviewed+ecosystem%3Acomposer"/>
     <subtitle>Security Advisory for PHP packages hosted at packagist.org on GitHub</subtitle>
@@ -11,6 +11,280 @@
     <category term="HIGH"/>
     <category term="MODERATE"/>
     <category term="LOW"/>
+    <entry>
+        <title type="html"><![CDATA[[nesbot/carbon] Carbon: isoFormat() and translatedFormat() take quadratic time in the length of the format string]]></title>
+        <id>https://github.com/advisories/GHSA-2v85-79j8-g549</id>
+        <link href="https://github.com/advisories/GHSA-2v85-79j8-g549"/>
+        <updated>2026-12-10T00:03:04.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p><code>Carbon::isoFormat()</code> walks the format with <code>mb_substr($format, $i, 1)</code>, copies the remainder of the format with <code>mb_substr($format, $i)</code> for every character, and splices the output of every unit token and macro-format back into <code>$format</code>. Each of those steps is linear in the format length, so the method is quadratic in the number of tokens, with a large constant from <code>mb_*</code> on UTF-8. <code>translatedFormat()</code> has the same per-character <code>mb_substr()</code> loop and then calls <code>isoFormat()</code>.</p>
+<p>A 32 KB format of <code>x</code> tokens takes 27 s on PHP 8.5; 8 KB of <code>LLLL</code> takes 3.6 s; <code>rawFormat()</code> on the same input takes 1 ms. This only matters where the format string is user-controlled (a "custom date format" preference is the typical case), which is why I would also accept this being handled as a plain performance fix rather than an advisory.</p>
+<p>Tested on 3.15.1; the splicing code is present in every 2.x and 3.x release. </p>
+<h3 id="details">Details</h3>
+<p>Tested on 3.15.1 (commit ce0e5636) with PHP 8.5.12.</p>
+<p>Affected methods: <code>Carbon\Traits\Date::isoFormat()</code> (<code>src/Carbon/Traits/Date.php</code>, around lines 2327–2425) and <code>Date::translatedFormat()</code> (around lines 2483–2553), on <code>Carbon</code>, <code>CarbonImmutable</code> and anything using the trait. <code>format()</code> is affected only when the application has installed <code>translatedFormat</code>/<code>isoFormat</code> as its format function (<code>Carbon::setFormatFunction()</code> or the <code>formatFunction</code> setting). <code>createFromIsoFormat()</code> is not affected (it uses <code>preg_replace_callback</code>, linear: 100 KB in 7 ms).</p>
+<p>In <code>isoFormat()</code>, for each position <code>$i</code>:</p>
+<ol>
+<li><code>$char = mb_substr($format, $i, 1)</code> and <code>$input = mb_substr($format, $i)</code> both rescan the UTF-8 string from the start, O(n) each.</li>
+<li>For a unit token the output is spliced into the format, <code>$format = mb_substr($format, 0, $i).$sequence.mb_substr($format, $i + mb_strlen($code))</code>, and <code>$length = mb_strlen($format)</code> is recomputed: O(n) per token.</li>
+<li>For a macro-format (<code>L</code>, <code>LL</code>, <code>LT</code>, …) the ~10–35 character expansion is spliced in the same way and then re-read, so each macro costs several more O(n) steps.</li>
+</ol>
+<p>Plain literals that are not tokens are cheap (nothing is spliced), which is why the problem is easy to miss: <code>str_repeat('-', 16000)</code> formats in a few ms, <code>str_repeat('x', 16000)</code> takes 6.6 s.</p>
+<h3 id="suggested-fix">Suggested fix</h3>
+<p>The proposed patch rewrites the loop to be linear without changing the output:</p>
+<ul>
+<li>read the format byte by byte (every token, <code>[</code>, <code>]</code> and <code>\</code> is ASCII; any other byte is a literal and is copied through, so multibyte characters are preserved);</li>
+<li>match tokens with <code>\G</code>-anchored <code>preg_match()</code> at an offset instead of copying the remainder;</li>
+<li>append unit output to <code>$result</code> instead of splicing it into <code>$format</code> (the original already skipped over the spliced output, so this is equivalent);</li>
+<li>expand a macro-format into its own frame on a small stack that is read before the rest of the current frame; the frame depth implements the existing "up to 5 nested macro expansions at the same position" rule;</li>
+<li><code>translatedFormat()</code> switches <code>mb_substr($format, $i, 1)</code> to <code>$format[$i]</code> and <code>mb_substr($format, $i, 2)</code> to <code>substr($format, $i, 2)</code>.</li>
+</ul>
+<p>The full suite, including the 800+ locale fixtures in the localization suite, passes unchanged (6349 tests, with <code>php -d memory_limit=-1</code>), phpstan and php-cs-fixer are clean. New <code>tests/Carbon/IsoFormatComplexityTest.php</code>: three timing tests (<code>#[Group('performance')]</code>, 1 s threshold; 6.6 s, 3.95 s and 5 s before, under 0.1 s after) and two tests pinning the output for escaped multibyte characters, bracket literals, nested macros, unterminated escapes and unterminated brackets in <code>fr</code>.</p>
+<h3 id="disclosure">Disclosure</h3>
+<ul>
+<li>Sent alongside the <code>CarbonInterval::fromString()</code> report. Handle them independently.</li>
+</ul>
+<h3 id="proof-of-concept">Proof of concept</h3>
+<p>Install <code>nesbot/carbon</code> 3.15.1 and run:</p>
+<pre><code class="language-php">&lt;?php
+require 'vendor/autoload.php';
+
+use Carbon\Carbon;
+
+$date = Carbon::parse('2020-01-01 12:34:56');
+
+foreach ([8_000, 16_000, 32_000] as $n) {
+    $format = str_repeat('x', $n);          // "x" = milliseconds timestamp token
+    $start = microtime(true);
+    $date-&gt;isoFormat($format);
+    printf("isoFormat    x*%-6d %6.2f s\n", $n, microtime(true) - $start);
+
+    $start = microtime(true);
+    $date-&gt;rawFormat($format);              // native, for comparison
+    printf("rawFormat    x*%-6d %6.3f s\n", $n, microtime(true) - $start);
+}
+
+foreach ([1_000, 2_000, 4_000] as $n) {
+    $start = microtime(true);
+    $date-&gt;isoFormat(str_repeat('LLLL', $n));
+    printf("isoFormat LLLL*%-6d %6.2f s\n", $n, microtime(true) - $start);
+}
+
+$start = microtime(true);
+$date-&gt;translatedFormat(str_repeat('é', 40_000));
+printf("translatedFormat é*40000 %6.2f s\n", microtime(true) - $start);
+</code></pre>
+<p>Observed on 3.15.1, PHP 8.5.12 CLI, macOS (Apple silicon):</p>
+<table>
+<thead>
+<tr>
+<th>Format</th>
+<th>Size</th>
+<th>Time 3.15.1</th>
+<th>Time with the patch</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>x</code> × 8 000</td>
+<td>8 KB</td>
+<td>1.66 s</td>
+<td>0.008 s</td>
+</tr>
+<tr>
+<td><code>x</code> × 16 000</td>
+<td>16 KB</td>
+<td>6.6 s</td>
+<td>0.017 s</td>
+</tr>
+<tr>
+<td><code>x</code> × 32 000</td>
+<td>32 KB</td>
+<td>27.0 s</td>
+<td>0.035 s</td>
+</tr>
+<tr>
+<td><code>Y</code> × 40 000</td>
+<td>40 KB</td>
+<td>1.17 s</td>
+<td>0.015 s</td>
+</tr>
+<tr>
+<td><code>LLLL</code> × 1 000</td>
+<td>4 KB</td>
+<td>0.9 s</td>
+<td>0.03 s</td>
+</tr>
+<tr>
+<td><code>LLLL</code> × 2 000</td>
+<td>8 KB</td>
+<td>3.6–3.95 s</td>
+<td>0.07 s</td>
+</tr>
+<tr>
+<td><code>LLLL</code> × 4 000</td>
+<td>16 KB</td>
+<td>14.7 s</td>
+<td>0.13 s</td>
+</tr>
+<tr>
+<td><code>LLLL</code> × 8 000</td>
+<td>32 KB</td>
+<td>&gt; 30 s (aborted)</td>
+<td>0.27 s</td>
+</tr>
+<tr>
+<td><code>translatedFormat('é' × 40 000)</code></td>
+<td>80 KB</td>
+<td>7.8 s</td>
+<td>0.04 s</td>
+</tr>
+<tr>
+<td><code>rawFormat('x' × 32 000)</code></td>
+<td>32 KB</td>
+<td>0.001 s</td>
+<td>0.001 s</td>
+</tr>
+</tbody></table>
+<p>Doubling the format multiplies the time by about 4.</p>
+<p>PHPUnit tests in the patch (<code>tests/Carbon/IsoFormatComplexityTest.php</code>):</p>
+<ul>
+<li><code>testIsoFormatIsLinearInTheFormatLength</code>, <code>testIsoFormatMacroExpansionIsLinearInTheFormatLength</code>, <code>testTranslatedFormatIsLinearInTheFormatLength</code>: fail on 3.15.1, pass with the patch.</li>
+<li><code>testIsoFormatKeepsItsSemanticsForMultibyteEscapesAndMacros</code>, <code>testTranslatedFormatKeepsItsSemanticsForMultibyteLiterals</code>: pass before and after.</li>
+</ul>
+<h3 id="impact">Impact</h3>
+<p>Denial of service through inefficient algorithmic complexity, conditional on the application letting users supply the format string.</p>
+<p>Who is affected:</p>
+<ul>
+<li>Applications that pass a user-controlled string as the format to <code>isoFormat()</code> or <code>translatedFormat()</code> (for example a free-text "date format" user preference), or to <code>format()</code> after making one of those the format function.</li>
+<li>Not affected: fixed formats written by the developer, <code>rawFormat()</code>/<code>format()</code> with the native implementation, <code>createFromIsoFormat()</code>, and applications that validate the format against an allow-list or a short maximum length.</li>
+</ul>
+<p>Where it applies, a 32 KB format ties up a worker for about half a minute, and 64 KB for a few minutes (extrapolated, not measured). I did not measure the effect on a real web server.</p>
+<p><strong>Workaround:</strong> cap the length of user-chosen formats (a real format is under 100 characters) or restrict them to an allow-list.</p>
+<h3 id="reporter">Reporter</h3>
+<p>Jonathan Mitchell (@localhost8080), reporting as an individual.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/CarbonPHP/carbon/security/advisories/GHSA-2v85-79j8-g549">https://github.com/CarbonPHP/carbon/security/advisories/GHSA-2v85-79j8-g549</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-141398">https://nvd.nist.gov/vuln/detail/CVE-2026-141398</a></li>
+<li><a href="https://github.com/CarbonPHP/carbon/commit/c38ab16912c33c8af36afe592c248e485a82798c">https://github.com/CarbonPHP/carbon/commit/c38ab16912c33c8af36afe592c248e485a82798c</a></li>
+<li><a href="https://github.com/CarbonPHP/carbon/commit/c3ce3f3f1a9c4462728a41d32099571b5acf84ab">https://github.com/CarbonPHP/carbon/commit/c3ce3f3f1a9c4462728a41d32099571b5acf84ab</a></li>
+<li><a href="https://github.com/CarbonPHP/carbon/releases/tag/3.15.2">https://github.com/CarbonPHP/carbon/releases/tag/3.15.2</a></li>
+<li><a href="https://github.com/advisories/GHSA-2v85-79j8-g549">https://github.com/advisories/GHSA-2v85-79j8-g549</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-2v85-79j8-g549</uri>
+        </author>
+        <category label="severity" term="MODERATE"/>
+        <published>2026-12-10T00:02:50.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[nesbot/carbon] Carbon: CarbonInterval::fromString() takes quadratic time in the number of parts (CPU exhaustion from a long duration string)]]></title>
+        <id>https://github.com/advisories/GHSA-5m4p-gmwq-gpww</id>
+        <link href="https://github.com/advisories/GHSA-5m4p-gmwq-gpww"/>
+        <updated>2026-12-10T00:03:04.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p><code>CarbonInterval::fromString()</code> consumes the parts of the duration string with <code>while (... = array_shift($parts))</code>. <code>array_shift()</code> re-indexes the whole list on every call, so parsing n parts costs O(n²). A user-supplied duration of 240 KB (<code>"1s 1s 1s …"</code>) takes about 4.3 s and 1 MB takes about 95 s on PHP 8.5, with no error and linear memory. <code>CarbonInterval::parseFromLocale()</code> feeds user input straight into the same loop.</p>
+<p>Tested on 3.15.1. The loop is unchanged since <code>fromString()</code> was added in 1.25.0, so all 2.x and 3.x releases are affected. </p>
+<h3 id="details">Details</h3>
+<p>Tested on 3.15.1 (commit ce0e5636) with PHP 8.5.12. The code has been the same since commit 1b4434e0 ("Create CarbonInterval::fromString(string) method", 1.25.0, 2018).</p>
+<p>Affected component: <code>Carbon\CarbonInterval::fromString()</code> (<code>src/Carbon/CarbonInterval.php</code>, around line 1014), and through it <code>CarbonInterval::parseFromLocale()</code>. <code>CarbonInterval::make()</code> and <code>CarbonPeriod</code> are not a practical path: their pre-check regex <code>^(?:\h*-?\d+(?:\.\d+)?\h*[a-z]+)+$</code> hits the PCRE JIT stack limit at a few thousand parts and the call fails fast with <code>InvalidFormatException</code>.</p>
+<p><code>fromString()</code> first tokenises the string with one <code>preg_match_all()</code>, which is linear, then runs:</p>
+<pre><code class="language-php">while ([$part, $value, $unit] = array_shift($parts)) {
+</code></pre>
+<p>The shift is used because fractional units push extra parts onto the end of the list while it is being consumed (<code>0.5d</code> adds a <code>12h</code> part). <code>array_shift()</code> on a packed PHP array moves and re-indexes every remaining element, so the loop body runs n times at O(n) each.</p>
+<h3 id="suggested-fix">Suggested fix</h3>
+<p>Iterate by index; appended parts are still visited:</p>
+<pre><code class="language-php">for ($index = 0; isset($parts[$index]); $index++) {
+    [$part, $value, $unit] = $parts[$index];
+</code></pre>
+<p>The proposed patch does exactly that and adds <code>tests/CarbonInterval/FromStringComplexityTest.php</code>: two timing tests (<code>#[Group('performance')]</code>, 80 000 parts must finish in under 1 s; 4.65 s before, 0.025 s after) and two tests pinning the existing behaviour (fraction parts appended during the loop are still expanded; an invalid unit after many valid parts still throws <code>InvalidIntervalException</code> with the same message). The full suite passes unchanged (6349 tests, run with <code>php -d memory_limit=-1</code>), phpstan and php-cs-fixer are clean.</p>
+<h3 id="proof-of-concept">Proof of concept</h3>
+<p>Install <code>nesbot/carbon</code> 3.15.1 and run:</p>
+<pre><code class="language-php">&lt;?php
+require 'vendor/autoload.php';
+
+use Carbon\CarbonInterval;
+
+foreach ([20_000, 40_000, 80_000, 333_333] as $parts) {
+    $definition = str_repeat('1s ', $parts);   // 333 333 parts = 1 MB
+    $start = microtime(true);
+    $interval = CarbonInterval::fromString($definition);
+    printf("%7d parts (%4d KB): %6.2f s  (total %d s)\n", $parts, \strlen($definition) &gt;&gt; 10, microtime(true) - $start, $interval-&gt;totalSeconds);
+}
+</code></pre>
+<p>Observed on 3.15.1, PHP 8.5.12 CLI, macOS (Apple silicon):</p>
+<table>
+<thead>
+<tr>
+<th>Parts</th>
+<th>Size</th>
+<th>Time 3.15.1</th>
+<th>Time with the patch</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>20 000</td>
+<td>60 KB</td>
+<td>0.42 s</td>
+<td>0.02 s</td>
+</tr>
+<tr>
+<td>40 000</td>
+<td>120 KB</td>
+<td>1.18 s</td>
+<td>0.01 s</td>
+</tr>
+<tr>
+<td>80 000</td>
+<td>240 KB</td>
+<td>4.3–4.65 s</td>
+<td>0.025 s</td>
+</tr>
+<tr>
+<td>333 333</td>
+<td>1 MB</td>
+<td>94.8 s</td>
+<td>0.1 s</td>
+</tr>
+</tbody></table>
+<p>Doubling the input multiplies the time by about 3.6–4. <code>CarbonInterval::parseFromLocale(str_repeat('1s ', 80_000), 'en')</code> takes 4.15 s. Peak memory stays linear (+26 MB for 80 000 parts) and no exception is thrown, so the request simply runs until <code>max_execution_time</code> or the FPM timeout.</p>
+<p>PHPUnit tests in the patch (<code>tests/CarbonInterval/FromStringComplexityTest.php</code>):</p>
+<ul>
+<li><code>testFromStringIsLinearInTheNumberOfParts</code>, <code>testParseFromLocaleIsLinearInTheNumberOfParts</code>: fail on 3.15.1, pass with the patch.</li>
+<li><code>testFromStringStillExpandsFractionsAppendedWhileLooping</code>, <code>testFromStringStillRejectsAnInvalidUnitAfterManyValidParts</code>: pass before and after.</li>
+</ul>
+<h3 id="impact">Impact</h3>
+<p>Denial of service through inefficient algorithmic complexity.</p>
+<p>Who is affected:</p>
+<ul>
+<li>Applications that pass a user-supplied duration string to <code>CarbonInterval::fromString()</code> or <code>CarbonInterval::parseFromLocale()</code> without a strict length limit. Both are documented as the way to read human-typed durations such as <code>1h 30m</code>, so form fields and API parameters are the normal input.</li>
+<li>Not affected: <code>CarbonInterval::make()</code>, <code>CarbonPeriod::create()</code> with a duration string, <code>CarbonInterval::createFromDateString()</code>, ISO 8601 durations (<code>P1DT2H</code>), and callers that cap the input at a few KB.</li>
+</ul>
+<p>Each such request pins a PHP worker for seconds to minutes (1 MB → 95 s) with a request body well under the default <code>post_max_size</code>. I did not measure the effect on a real web server, such as worker-pool exhaustion under concurrent requests.</p>
+<p><strong>Workaround:</strong> reject or truncate duration strings longer than a few hundred bytes before calling <code>fromString()</code> / <code>parseFromLocale()</code>, or validate them against <code>^(\d+(\.\d+)?\s*[a-zµ]+\s*){1,20}$</code> first.</p>
+<h3 id="reporter">Reporter</h3>
+<p>Jonathan Mitchell (@localhost8080), reporting as an individual.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/CarbonPHP/carbon/security/advisories/GHSA-5m4p-gmwq-gpww">https://github.com/CarbonPHP/carbon/security/advisories/GHSA-5m4p-gmwq-gpww</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-140253">https://nvd.nist.gov/vuln/detail/CVE-2026-140253</a></li>
+<li><a href="https://github.com/CarbonPHP/carbon/commit/2405a576007b595acd210b43b3754613a990254b">https://github.com/CarbonPHP/carbon/commit/2405a576007b595acd210b43b3754613a990254b</a></li>
+<li><a href="https://github.com/CarbonPHP/carbon/commit/cfe4575f2dd37e5e646409bfc98ddceb15f81a72">https://github.com/CarbonPHP/carbon/commit/cfe4575f2dd37e5e646409bfc98ddceb15f81a72</a></li>
+<li><a href="https://github.com/CarbonPHP/carbon/releases/tag/3.15.2">https://github.com/CarbonPHP/carbon/releases/tag/3.15.2</a></li>
+<li><a href="https://github.com/advisories/GHSA-5m4p-gmwq-gpww">https://github.com/advisories/GHSA-5m4p-gmwq-gpww</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-5m4p-gmwq-gpww</uri>
+        </author>
+        <category label="severity" term="MODERATE"/>
+        <published>2026-12-10T00:02:32.000Z</published>
+    </entry>
     <entry>
         <title type="html"><![CDATA[[mantisbt/mantisbt] MantisBT: SOAP API Authentication Bypass with Privilege Escalation to Administrator]]></title>
         <id>https://github.com/advisories/GHSA-c2xg-qjqw-2v98</id>
@@ -794,91 +1068,5 @@ videos_id=1 UNION SELECT user,password,3,4,5,6,7,8 FROM users-- -
         </author>
         <category label="severity" term="MODERATE"/>
         <published>2026-12-03T21:08:03.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[laravel/framework] Laravel: `in` / `Rule::in` validation rule bypass via loose comparison]]></title>
-        <id>https://github.com/advisories/GHSA-h2hg-mfj4-rg7q</id>
-        <link href="https://github.com/advisories/GHSA-h2hg-mfj4-rg7q"/>
-        <updated>2026-12-03T18:54:46.000Z</updated>
-        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
-<p>The <code>in</code> validation rule (and <code>Rule::in</code>, and <code>not_in</code> via the same code) compares
-the scalar input to the allowlist with a <strong>non-strict</strong> <code>in_array()</code>. PHP 8 then
-compares numeric strings numerically, so many values that are <strong>not literally in
-the list</strong> pass validation — including whitespace-padded, leading-zero,
-signed, and scientific-notation forms, and an embedded newline. The value
-returned by <code>validated()</code> / <code>valid()</code> is the <strong>raw, un-canonicalized</strong> input, so
-the attacker-controlled bytes flow through to the application even though the
-rule was supposed to constrain them to a fixed set.</p>
-<p>The array branch of the same method already compares as strings
-(<code>array_diff</code>), so this is an internal inconsistency, not intended behavior.</p>
-<h2 id="impact">Impact</h2>
-<p>Any allowlist of numeric values — feature flags (<code>in:0,1</code>), status codes,
-role/tenant/enum IDs stored as integers may be bypassed with an
-equivalent-but-not-identical representation. </p>
-<h2 id="patched">Patched</h2>
-<p>Fixed in <a href="https://github.com/laravel/framework/pull/61146">#61146</a> </p>
-<h2 id="reported-by">Reported by</h2>
-<p>— Sergey Sannikov, GitHub @semx</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/laravel/framework/security/advisories/GHSA-h2hg-mfj4-rg7q">https://github.com/laravel/framework/security/advisories/GHSA-h2hg-mfj4-rg7q</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-142649">https://nvd.nist.gov/vuln/detail/CVE-2026-142649</a></li>
-<li><a href="https://github.com/laravel/framework/pull/61146">https://github.com/laravel/framework/pull/61146</a></li>
-<li><a href="https://github.com/laravel/framework/commit/0db83d4177675d9290bee91f33f90b2b5828e56e">https://github.com/laravel/framework/commit/0db83d4177675d9290bee91f33f90b2b5828e56e</a></li>
-<li><a href="https://github.com/laravel/framework/releases/tag/v12.67.0">https://github.com/laravel/framework/releases/tag/v12.67.0</a></li>
-<li><a href="https://github.com/laravel/framework/releases/tag/v13.26.0">https://github.com/laravel/framework/releases/tag/v13.26.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-h2hg-mfj4-rg7q">https://github.com/advisories/GHSA-h2hg-mfj4-rg7q</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-h2hg-mfj4-rg7q</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-03T18:54:45.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[laravel/framework] Laravel: `in` / `Rule::in` validation rule bypass via loose comparison]]></title>
-        <id>https://github.com/advisories/GHSA-h2hg-mfj4-rg7q</id>
-        <link href="https://github.com/advisories/GHSA-h2hg-mfj4-rg7q"/>
-        <updated>2026-12-03T18:54:46.000Z</updated>
-        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
-<p>The <code>in</code> validation rule (and <code>Rule::in</code>, and <code>not_in</code> via the same code) compares
-the scalar input to the allowlist with a <strong>non-strict</strong> <code>in_array()</code>. PHP 8 then
-compares numeric strings numerically, so many values that are <strong>not literally in
-the list</strong> pass validation — including whitespace-padded, leading-zero,
-signed, and scientific-notation forms, and an embedded newline. The value
-returned by <code>validated()</code> / <code>valid()</code> is the <strong>raw, un-canonicalized</strong> input, so
-the attacker-controlled bytes flow through to the application even though the
-rule was supposed to constrain them to a fixed set.</p>
-<p>The array branch of the same method already compares as strings
-(<code>array_diff</code>), so this is an internal inconsistency, not intended behavior.</p>
-<h2 id="impact">Impact</h2>
-<p>Any allowlist of numeric values — feature flags (<code>in:0,1</code>), status codes,
-role/tenant/enum IDs stored as integers may be bypassed with an
-equivalent-but-not-identical representation. </p>
-<h2 id="patched">Patched</h2>
-<p>Fixed in <a href="https://github.com/laravel/framework/pull/61146">#61146</a> </p>
-<h2 id="reported-by">Reported by</h2>
-<p>— Sergey Sannikov, GitHub @semx</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/laravel/framework/security/advisories/GHSA-h2hg-mfj4-rg7q">https://github.com/laravel/framework/security/advisories/GHSA-h2hg-mfj4-rg7q</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-142649">https://nvd.nist.gov/vuln/detail/CVE-2026-142649</a></li>
-<li><a href="https://github.com/laravel/framework/pull/61146">https://github.com/laravel/framework/pull/61146</a></li>
-<li><a href="https://github.com/laravel/framework/commit/0db83d4177675d9290bee91f33f90b2b5828e56e">https://github.com/laravel/framework/commit/0db83d4177675d9290bee91f33f90b2b5828e56e</a></li>
-<li><a href="https://github.com/laravel/framework/releases/tag/v12.67.0">https://github.com/laravel/framework/releases/tag/v12.67.0</a></li>
-<li><a href="https://github.com/laravel/framework/releases/tag/v13.26.0">https://github.com/laravel/framework/releases/tag/v13.26.0</a></li>
-<li><a href="https://github.com/advisories/GHSA-h2hg-mfj4-rg7q">https://github.com/advisories/GHSA-h2hg-mfj4-rg7q</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-h2hg-mfj4-rg7q</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-03T18:54:45.000Z</published>
     </entry>
 </feed>
