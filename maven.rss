@@ -2,7 +2,7 @@
 <feed xmlns="http://www.w3.org/2005/Atom">
     <id>https://azu.github.io/github-advisory-database-rss/maven.rss</id>
     <title>Security Advisory for Java artifacts hosted at the Maven central repository</title>
-    <updated>2026-12-10T10:56:10.214Z</updated>
+    <updated>2026-12-11T03:59:58.060Z</updated>
     <generator>github-advisory-database-rss</generator>
     <link rel="alternate" href="https://github.com/advisories?query=type%3Areviewed+ecosystem%3Amaven"/>
     <subtitle>Security Advisory for Java artifacts hosted at the Maven central repository on GitHub</subtitle>
@@ -11,6 +11,303 @@
     <category term="HIGH"/>
     <category term="MODERATE"/>
     <category term="LOW"/>
+    <entry>
+        <title type="html"><![CDATA[[io.micronaut.grpc:micronaut-protobuff-json-support] Micronaut gRPC JSON proxy aggregates unbounded server-streaming responses into memory]]></title>
+        <id>https://github.com/advisories/GHSA-mq5m-fmj8-28hr</id>
+        <link href="https://github.com/advisories/GHSA-mq5m-fmj8-28hr"/>
+        <updated>2026-12-11T00:26:11.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p>The JSON-to-gRPC proxy in <code>protobuff-json-support</code> can aggregate an unbounded server-streaming response in memory. A request to an exposed streaming method is collected into a <code>List&lt;Message&gt;</code>, then converted into a second list of JSON strings and one joined JSON array before the HTTP response is returned. An attacker who can reach the proxy and invoke a method that emits many or large messages can drive the serving JVM into heap exhaustion.</p>
+<h3 id="details">Details</h3>
+<p><code>GrpcProxyController</code> registers the JSON proxy under the configurable <code>grpc-json</code> path and exposes <code>@Post("/{serviceName}/{methodName}")</code>, accepting caller-controlled service and method names plus a JSON request body at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/GrpcProxyController.java:56</code> and <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/GrpcProxyController.java:67</code>. The controller forwards those values directly into <code>grpcProxyService.invokeGrpcMethod(...)</code> at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/GrpcProxyController.java:72</code>. In <code>GrpcProxyService</code>, the method lookup uses the supplied service and method names at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:103</code>, then invokes the resolved backend and stores the returned <code>List&lt;Message&gt;</code> in <code>responseMessages</code> at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:130</code>. The reflective streaming path initializes <code>responseHolder</code> as an <code>ArrayList</code>-backed synchronized list at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:175</code>, and each <code>onNext</code> appends another response message without a count or byte limit at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:185</code>. After collection, the multiple-response branch converts every message to JSON and collects those strings into another list at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:149</code>, then joins all strings into one JSON array at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:153</code>. There is no authentication, authorization, per-client quota, response-count cap, or response-byte cap in this proxy path before those allocations, and the timeout at <code>GrpcProxyService.java:203</code> is reached only after the backend invocation returns.</p>
+<h3 id="poc">PoC</h3>
+<p><a href="https://github.com/user-attachments/files/29894687/poc.zip">poc.zip</a></p>
+<pre><code class="language-bash">bash ./poc/run.sh
+</code></pre>
+<pre><code class="language-text">java.lang.OutOfMemoryError: Java heap space
+</code></pre>
+<p>The heap-exhaustion line is the verifier fingerprint for the vulnerable path: the harness invokes the pinned upstream <code>GrpcProxyService</code> with a streaming backend that emits many large messages, causing the proxy's unbounded collection and JSON aggregation to exhaust a 48 MiB JVM heap. A non-zero exit without this line would indicate an unrelated build or setup failure, not this bug.</p>
+<h3 id="impact">Impact</h3>
+<p>A remote unauthenticated HTTP client can exploit this when a Micronaut application includes <code>protobuff-json-support</code>, exposes the JSON proxy route on a reachable network path, and has at least one proxied gRPC method that can produce a large finite server-streaming response or many large messages for attacker-influenced input. The proxy does not enforce authentication, authorization, response-count limits, response-byte limits, or per-client quotas before accumulation and serialization, so one request can consume heap in proportion to the full streamed response. The observed effect is denial of service for the JVM hosting the proxy through <code>java.lang.OutOfMemoryError: Java heap space</code>; the finding does not claim data disclosure or integrity modification.</p>
+<h3 id="suggested-fix">Suggested fix</h3>
+<pre><code class="language-001-fix.diff">--- a/protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java
++++ b/protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java
+@@ -35,7 +35,6 @@
+ import java.util.List;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.TimeUnit;
+-import java.util.stream.Collectors;
+ 
+ /**
+  * A service responsible for enabling interaction with gRPC methods through a JSON-based interface.
+@@ -72,6 +71,8 @@
+ 
+     private final GrpcServiceRegistry registry;
+     private final ApplicationContext context;
++    private static final int MAX_RESPONSE_MESSAGES = 10_000;
++    private static final int MAX_RESPONSE_JSON_CHARS = 16 * 1024 * 1024;
+     private final ProtobufJsonTranscoder transcoder;
+ 
+     public GrpcProxyService(GrpcServiceRegistry registry,
+@@ -146,11 +147,7 @@
+             return transcoder.toJson(responseMessages.get(0));
+         } else {
+             // If multiple messages were received (streaming), format as a JSON array
+-            List&lt;String&gt; jsonResponses = responseMessages.stream()
+-                .map(transcoder::toJson)
+-                .collect(Collectors.toList());
+-            // Construct the JSON array string
+-            return "[" + String.join(",", jsonResponses) + "]";
++            return toJsonArray(responseMessages);
+         }
+     }
+ 
+@@ -182,6 +179,9 @@
+             @Override
+             public void onNext(Message message) {
+                 // Add the message to the list instead of overwriting
++                if (responseHolder.size() &gt;= MAX_RESPONSE_MESSAGES) {
++                    throw new GrpcInvocationException("gRPC response exceeded the maximum response message count.");
++                }
+                 responseHolder.add(message);
+             }
+ 
+@@ -215,4 +215,24 @@
+         // Return the list of collected messages
+         return responseHolder;
+     }
++
++    private String toJsonArray(List&lt;Message&gt; responseMessages) {
++        StringBuilder jsonResponse = new StringBuilder("[");
++        for (Message responseMessage : responseMessages) {
++            String responseJson = transcoder.toJson(responseMessage);
++            int additionalChars = responseJson.length();
++            if (jsonResponse.length() &gt; 1) {
++                additionalChars++;
++            }
++            if (jsonResponse.length() + additionalChars + 1 &gt; MAX_RESPONSE_JSON_CHARS) {
++                throw new GrpcInvocationException("gRPC response exceeded the maximum JSON response size.");
++            }
++            if (jsonResponse.length() &gt; 1) {
++                jsonResponse.append(',');
++            }
++            jsonResponse.append(responseJson);
++        }
++        jsonResponse.append(']');
++        return jsonResponse.toString();
++    }
+ }
+</code></pre>
+<p><em>Reported by Team Atlanta.</em></p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/security/advisories/GHSA-mq5m-fmj8-28hr">https://github.com/micronaut-projects/micronaut-grpc/security/advisories/GHSA-mq5m-fmj8-28hr</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-81191">https://nvd.nist.gov/vuln/detail/CVE-2026-81191</a></li>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/commit/10257d0cb176a819acbf7ea11c40fa7bd729e488">https://github.com/micronaut-projects/micronaut-grpc/commit/10257d0cb176a819acbf7ea11c40fa7bd729e488</a></li>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/commit/36465ad48aaf0da95081ca7b8271da830c09a484">https://github.com/micronaut-projects/micronaut-grpc/commit/36465ad48aaf0da95081ca7b8271da830c09a484</a></li>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/releases/tag/v4.13.0">https://github.com/micronaut-projects/micronaut-grpc/releases/tag/v4.13.0</a></li>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/releases/tag/v5.0.1">https://github.com/micronaut-projects/micronaut-grpc/releases/tag/v5.0.1</a></li>
+<li><a href="https://github.com/advisories/GHSA-mq5m-fmj8-28hr">https://github.com/advisories/GHSA-mq5m-fmj8-28hr</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-mq5m-fmj8-28hr</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-11T00:26:08.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[io.micronaut.grpc:micronaut-protobuff-json-support] Micronaut gRPC JSON proxy aggregates unbounded server-streaming responses into memory]]></title>
+        <id>https://github.com/advisories/GHSA-mq5m-fmj8-28hr</id>
+        <link href="https://github.com/advisories/GHSA-mq5m-fmj8-28hr"/>
+        <updated>2026-12-11T00:26:11.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="summary">Summary</h3>
+<p>The JSON-to-gRPC proxy in <code>protobuff-json-support</code> can aggregate an unbounded server-streaming response in memory. A request to an exposed streaming method is collected into a <code>List&lt;Message&gt;</code>, then converted into a second list of JSON strings and one joined JSON array before the HTTP response is returned. An attacker who can reach the proxy and invoke a method that emits many or large messages can drive the serving JVM into heap exhaustion.</p>
+<h3 id="details">Details</h3>
+<p><code>GrpcProxyController</code> registers the JSON proxy under the configurable <code>grpc-json</code> path and exposes <code>@Post("/{serviceName}/{methodName}")</code>, accepting caller-controlled service and method names plus a JSON request body at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/GrpcProxyController.java:56</code> and <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/GrpcProxyController.java:67</code>. The controller forwards those values directly into <code>grpcProxyService.invokeGrpcMethod(...)</code> at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/GrpcProxyController.java:72</code>. In <code>GrpcProxyService</code>, the method lookup uses the supplied service and method names at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:103</code>, then invokes the resolved backend and stores the returned <code>List&lt;Message&gt;</code> in <code>responseMessages</code> at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:130</code>. The reflective streaming path initializes <code>responseHolder</code> as an <code>ArrayList</code>-backed synchronized list at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:175</code>, and each <code>onNext</code> appends another response message without a count or byte limit at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:185</code>. After collection, the multiple-response branch converts every message to JSON and collects those strings into another list at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:149</code>, then joins all strings into one JSON array at <code>protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java:153</code>. There is no authentication, authorization, per-client quota, response-count cap, or response-byte cap in this proxy path before those allocations, and the timeout at <code>GrpcProxyService.java:203</code> is reached only after the backend invocation returns.</p>
+<h3 id="poc">PoC</h3>
+<p><a href="https://github.com/user-attachments/files/29894687/poc.zip">poc.zip</a></p>
+<pre><code class="language-bash">bash ./poc/run.sh
+</code></pre>
+<pre><code class="language-text">java.lang.OutOfMemoryError: Java heap space
+</code></pre>
+<p>The heap-exhaustion line is the verifier fingerprint for the vulnerable path: the harness invokes the pinned upstream <code>GrpcProxyService</code> with a streaming backend that emits many large messages, causing the proxy's unbounded collection and JSON aggregation to exhaust a 48 MiB JVM heap. A non-zero exit without this line would indicate an unrelated build or setup failure, not this bug.</p>
+<h3 id="impact">Impact</h3>
+<p>A remote unauthenticated HTTP client can exploit this when a Micronaut application includes <code>protobuff-json-support</code>, exposes the JSON proxy route on a reachable network path, and has at least one proxied gRPC method that can produce a large finite server-streaming response or many large messages for attacker-influenced input. The proxy does not enforce authentication, authorization, response-count limits, response-byte limits, or per-client quotas before accumulation and serialization, so one request can consume heap in proportion to the full streamed response. The observed effect is denial of service for the JVM hosting the proxy through <code>java.lang.OutOfMemoryError: Java heap space</code>; the finding does not claim data disclosure or integrity modification.</p>
+<h3 id="suggested-fix">Suggested fix</h3>
+<pre><code class="language-001-fix.diff">--- a/protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java
++++ b/protobuff-json-support/src/main/java/io/micronaut/protobuf/json/grpc/GrpcProxyService.java
+@@ -35,7 +35,6 @@
+ import java.util.List;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.TimeUnit;
+-import java.util.stream.Collectors;
+ 
+ /**
+  * A service responsible for enabling interaction with gRPC methods through a JSON-based interface.
+@@ -72,6 +71,8 @@
+ 
+     private final GrpcServiceRegistry registry;
+     private final ApplicationContext context;
++    private static final int MAX_RESPONSE_MESSAGES = 10_000;
++    private static final int MAX_RESPONSE_JSON_CHARS = 16 * 1024 * 1024;
+     private final ProtobufJsonTranscoder transcoder;
+ 
+     public GrpcProxyService(GrpcServiceRegistry registry,
+@@ -146,11 +147,7 @@
+             return transcoder.toJson(responseMessages.get(0));
+         } else {
+             // If multiple messages were received (streaming), format as a JSON array
+-            List&lt;String&gt; jsonResponses = responseMessages.stream()
+-                .map(transcoder::toJson)
+-                .collect(Collectors.toList());
+-            // Construct the JSON array string
+-            return "[" + String.join(",", jsonResponses) + "]";
++            return toJsonArray(responseMessages);
+         }
+     }
+ 
+@@ -182,6 +179,9 @@
+             @Override
+             public void onNext(Message message) {
+                 // Add the message to the list instead of overwriting
++                if (responseHolder.size() &gt;= MAX_RESPONSE_MESSAGES) {
++                    throw new GrpcInvocationException("gRPC response exceeded the maximum response message count.");
++                }
+                 responseHolder.add(message);
+             }
+ 
+@@ -215,4 +215,24 @@
+         // Return the list of collected messages
+         return responseHolder;
+     }
++
++    private String toJsonArray(List&lt;Message&gt; responseMessages) {
++        StringBuilder jsonResponse = new StringBuilder("[");
++        for (Message responseMessage : responseMessages) {
++            String responseJson = transcoder.toJson(responseMessage);
++            int additionalChars = responseJson.length();
++            if (jsonResponse.length() &gt; 1) {
++                additionalChars++;
++            }
++            if (jsonResponse.length() + additionalChars + 1 &gt; MAX_RESPONSE_JSON_CHARS) {
++                throw new GrpcInvocationException("gRPC response exceeded the maximum JSON response size.");
++            }
++            if (jsonResponse.length() &gt; 1) {
++                jsonResponse.append(',');
++            }
++            jsonResponse.append(responseJson);
++        }
++        jsonResponse.append(']');
++        return jsonResponse.toString();
++    }
+ }
+</code></pre>
+<p><em>Reported by Team Atlanta.</em></p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/security/advisories/GHSA-mq5m-fmj8-28hr">https://github.com/micronaut-projects/micronaut-grpc/security/advisories/GHSA-mq5m-fmj8-28hr</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-81191">https://nvd.nist.gov/vuln/detail/CVE-2026-81191</a></li>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/commit/10257d0cb176a819acbf7ea11c40fa7bd729e488">https://github.com/micronaut-projects/micronaut-grpc/commit/10257d0cb176a819acbf7ea11c40fa7bd729e488</a></li>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/commit/36465ad48aaf0da95081ca7b8271da830c09a484">https://github.com/micronaut-projects/micronaut-grpc/commit/36465ad48aaf0da95081ca7b8271da830c09a484</a></li>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/releases/tag/v4.13.0">https://github.com/micronaut-projects/micronaut-grpc/releases/tag/v4.13.0</a></li>
+<li><a href="https://github.com/micronaut-projects/micronaut-grpc/releases/tag/v5.0.1">https://github.com/micronaut-projects/micronaut-grpc/releases/tag/v5.0.1</a></li>
+<li><a href="https://github.com/advisories/GHSA-mq5m-fmj8-28hr">https://github.com/advisories/GHSA-mq5m-fmj8-28hr</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-mq5m-fmj8-28hr</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-11T00:26:08.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[de.tk.opensource:secon-tool] secon-tool: Sender Impersonation via Certificate Issuer Validation Gap]]></title>
+        <id>https://github.com/advisories/GHSA-qfq7-8jgh-2272</id>
+        <link href="https://github.com/advisories/GHSA-qfq7-8jgh-2272"/>
+        <updated>2026-12-11T00:24:00.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="impact">Impact</h3>
+<p>Certificate‑issuer validation gap leading to sender impersonation.</p>
+<p>A Sender Impersonation flaw enables an enrolled participant (i.e. a legitimate user whose certificate is stored in the recipient’s directory) to forge a SECON message that the receiver authenticates as coming from any other participant. The root cause is an inadequate issuer‑validation step that accepts any directory entry as a signing authority, regardless of whether the certificate is a Certificate Authority (CA).</p>
+<h4 id="affected-configurations">Affected configurations</h4>
+<p>Affected configurations populate the certificate directory with end-entity (participant) certificates. Deployments using an LDAP directory that holds only certificate-authority certificates are not affected through this path</p>
+<h3 id="patches">Patches</h3>
+<p>Fixed versions: &gt;= 1.2.3</p>
+<p>What the fix does
+Issuer lookup now rejects any certificate whose BasicConstraints value is not set (i.e. not a CA).</p>
+<h3 id="workarounds">Workarounds</h3>
+<p>Audit the keystore that secon-tool uses as its directory and remove any non-CA (end-entity) certificates; reserve the keystore for CA certificates and route participant lookup through an LDAP directory.</p>
+<h3 id="related">Related</h3>
+<p><a href="https://www.gkv-datenaustausch.de/media/dokumente/standards_und_normen/technische_spezifikationen/Anlage_16_-_Security_Schnittstelle.pdf">GKV - Anlage 16 -SECON Security Schnittstelle</a></p>
+<p>Machine Spirits Advisory MS-SECON-1f6bd9 <a href="https://machinespirits.com/advisory/1f6bd9/">https://machinespirits.com/advisory/1f6bd9/</a></p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/DieTechniker/secon-tool/security/advisories/GHSA-qfq7-8jgh-2272">https://github.com/DieTechniker/secon-tool/security/advisories/GHSA-qfq7-8jgh-2272</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-62359">https://nvd.nist.gov/vuln/detail/CVE-2026-62359</a></li>
+<li><a href="https://github.com/DieTechniker/secon-tool/pull/62">https://github.com/DieTechniker/secon-tool/pull/62</a></li>
+<li><a href="https://github.com/DieTechniker/secon-tool/commit/3b0b7dfd80e730e49f71a9a9114c608983ba5a90">https://github.com/DieTechniker/secon-tool/commit/3b0b7dfd80e730e49f71a9a9114c608983ba5a90</a></li>
+<li><a href="https://github.com/DieTechniker/secon-tool/releases/tag/1.2.3">https://github.com/DieTechniker/secon-tool/releases/tag/1.2.3</a></li>
+<li><a href="https://www.machinespirits.com/advisory/1f6bd9">https://www.machinespirits.com/advisory/1f6bd9</a></li>
+<li><a href="https://github.com/advisories/GHSA-qfq7-8jgh-2272">https://github.com/advisories/GHSA-qfq7-8jgh-2272</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-qfq7-8jgh-2272</uri>
+        </author>
+        <category label="severity" term="MODERATE"/>
+        <published>2026-12-11T00:23:57.000Z</published>
+    </entry>
+    <entry>
+        <title type="html"><![CDATA[[de.tk.opensource:secon-tool] secon-tool: Signature Verification Bypass via Unsigned CMS Message]]></title>
+        <id>https://github.com/advisories/GHSA-2c7x-4vwq-c58v</id>
+        <link href="https://github.com/advisories/GHSA-2c7x-4vwq-c58v"/>
+        <updated>2026-12-11T00:22:30.000Z</updated>
+        <content type="html"><![CDATA[<h3 id="impact">Impact</h3>
+<p>A signature‑verification bypass accepts unsigned CMS messages as genuine.</p>
+<p>Who is impacted?
+– Any client that uses secon‑tool ≤ v1.2.1 to process inbound messages signed and encrypted using the GKV SECON security interface (Anlage 16)
+– Deployments that gate submission at the transport layer (enrolled-sender certificate) are less exposed; the library-level defect remains, but the unauthenticated-outsider path is closed at the transport gate.</p>
+<p>Consequence
+– An attacker who knows the recipient’s public encryption certificate can inject arbitrary, unauthenticated payloads. The recipient treats the payload as if it were signed by a trusted sender.</p>
+<h3 id="patches">Patches</h3>
+<p>Fixed versions: &gt;= 1.2.2</p>
+<p>What the fix does
+– <em>DefaultSubscriber</em> now validates that the <em>SignerInfo</em> collection is non‑empty and throws an exception when it is not. This restores the mandatory “at least one signer” requirement stipulated by Anlage 16 §3.1.</p>
+<h3 id="workarounds">Workarounds</h3>
+<ol>
+<li><p><strong>Transport-level sender authentication</strong> – where the submission channel (e.g. an enrollment-gated GKV transport) gates delivery behind a sender certificate, an unauthenticated outsider cannot reach the verification path.</p>
+</li>
+<li><p><strong>Pre‑validation</strong> – Reject any inbound CMS <code>SignedData</code> whose <code>signerInfos</code> set is empty <strong>before</strong> invoking <code>secon‑tool</code>.</p>
+</li>
+</ol>
+<h3 id="related">Related</h3>
+<p><a href="https://www.gkv-datenaustausch.de/media/dokumente/standards_und_normen/technische_spezifikationen/Anlage_16_-_Security_Schnittstelle.pdf">GKV - Anlage 16 -SECON Security Schnittstelle</a></p>
+<p>Machine Spirits Advisory MS-SECON-d8f902 <a href="https://machinespirits.com/advisory/d8f902/">https://machinespirits.com/advisory/d8f902/</a></p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/DieTechniker/secon-tool/security/advisories/GHSA-2c7x-4vwq-c58v">https://github.com/DieTechniker/secon-tool/security/advisories/GHSA-2c7x-4vwq-c58v</a></li>
+<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-62358">https://nvd.nist.gov/vuln/detail/CVE-2026-62358</a></li>
+<li><a href="https://github.com/DieTechniker/secon-tool/pull/60">https://github.com/DieTechniker/secon-tool/pull/60</a></li>
+<li><a href="https://github.com/DieTechniker/secon-tool/commit/d969689080ec3fe087b903e02792dddb1522b034">https://github.com/DieTechniker/secon-tool/commit/d969689080ec3fe087b903e02792dddb1522b034</a></li>
+<li><a href="https://github.com/DieTechniker/secon-tool/releases/tag/1.2.2">https://github.com/DieTechniker/secon-tool/releases/tag/1.2.2</a></li>
+<li><a href="https://www.machinespirits.com/advisory/d8f902">https://www.machinespirits.com/advisory/d8f902</a></li>
+<li><a href="https://github.com/advisories/GHSA-2c7x-4vwq-c58v">https://github.com/advisories/GHSA-2c7x-4vwq-c58v</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-2c7x-4vwq-c58v</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-12-11T00:22:27.000Z</published>
+    </entry>
     <entry>
         <title type="html"><![CDATA[[org.apache.struts:struts2-bean-validation-plugin] Apache Struts: HTTP method restriction on action's default method not enforced]]></title>
         <id>https://github.com/advisories/GHSA-c4ww-8wjx-7f4w</id>
@@ -466,115 +763,5 @@
         </author>
         <category label="severity" term="CRITICAL"/>
         <published>2026-11-30T12:30:28.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[org.apache.struts:struts2-core] Apache Struts: Fetch Metadata Interceptor allows bypass of resource isolation policy]]></title>
-        <id>https://github.com/advisories/GHSA-482h-9v2m-w23f</id>
-        <link href="https://github.com/advisories/GHSA-482h-9v2m-w23f"/>
-        <updated>2026-12-09T23:05:42.000Z</updated>
-        <content type="html"><![CDATA[<p>Origin validation error vulnerability in Apache Struts. The Fetch Metadata Interceptor, which is part of the default interceptor stack, did not enforce its documented resource isolation policy: some cross-site requests that the policy rejects were accepted and reached the action. An application relying on the interceptor as a defence against cross-site request forgery and cross-origin information leaks did not receive that protection. Applications that protect their state-changing actions independently of Fetch Metadata, and that do not serve sensitive data in responses that another site could load, are not affected in practice. Releases before 6.0.0 do not include the interceptor and are not affected.</p>
-<p>This issue affects Apache Struts: from 6.0.0 through 6.12.0, from 7.0.0 through 7.4.0.</p>
-<p>Users are recommended to upgrade to version 6.13.0 or 7.5.0, which fixes the issue.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-133636">https://nvd.nist.gov/vuln/detail/CVE-2026-133636</a></li>
-<li><a href="https://cwiki.apache.org/confluence/display/WW/S2-080">https://cwiki.apache.org/confluence/display/WW/S2-080</a></li>
-<li><a href="http://www.openwall.com/lists/oss-security/2026/11/30/5">http://www.openwall.com/lists/oss-security/2026/11/30/5</a></li>
-<li><a href="https://github.com/apache/struts/commit/020bf7211">https://github.com/apache/struts/commit/020bf7211</a></li>
-<li><a href="https://github.com/apache/struts/commit/1d92b07b0">https://github.com/apache/struts/commit/1d92b07b0</a></li>
-<li><a href="https://github.com/apache/struts/releases/tag/STRUTS_6_13_0">https://github.com/apache/struts/releases/tag/STRUTS_6_13_0</a></li>
-<li><a href="https://github.com/apache/struts/releases/tag/STRUTS_7_5_0">https://github.com/apache/struts/releases/tag/STRUTS_7_5_0</a></li>
-<li><a href="https://issues.apache.org/jira/browse/WW-5753">https://issues.apache.org/jira/browse/WW-5753</a></li>
-<li><a href="https://github.com/advisories/GHSA-482h-9v2m-w23f">https://github.com/advisories/GHSA-482h-9v2m-w23f</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-482h-9v2m-w23f</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-11-30T12:30:28.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[org.apache.struts:struts2-core] Apache Struts: Fetch Metadata Interceptor allows bypass of resource isolation policy]]></title>
-        <id>https://github.com/advisories/GHSA-482h-9v2m-w23f</id>
-        <link href="https://github.com/advisories/GHSA-482h-9v2m-w23f"/>
-        <updated>2026-12-09T23:05:42.000Z</updated>
-        <content type="html"><![CDATA[<p>Origin validation error vulnerability in Apache Struts. The Fetch Metadata Interceptor, which is part of the default interceptor stack, did not enforce its documented resource isolation policy: some cross-site requests that the policy rejects were accepted and reached the action. An application relying on the interceptor as a defence against cross-site request forgery and cross-origin information leaks did not receive that protection. Applications that protect their state-changing actions independently of Fetch Metadata, and that do not serve sensitive data in responses that another site could load, are not affected in practice. Releases before 6.0.0 do not include the interceptor and are not affected.</p>
-<p>This issue affects Apache Struts: from 6.0.0 through 6.12.0, from 7.0.0 through 7.4.0.</p>
-<p>Users are recommended to upgrade to version 6.13.0 or 7.5.0, which fixes the issue.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-133636">https://nvd.nist.gov/vuln/detail/CVE-2026-133636</a></li>
-<li><a href="https://cwiki.apache.org/confluence/display/WW/S2-080">https://cwiki.apache.org/confluence/display/WW/S2-080</a></li>
-<li><a href="http://www.openwall.com/lists/oss-security/2026/11/30/5">http://www.openwall.com/lists/oss-security/2026/11/30/5</a></li>
-<li><a href="https://github.com/apache/struts/commit/020bf7211">https://github.com/apache/struts/commit/020bf7211</a></li>
-<li><a href="https://github.com/apache/struts/commit/1d92b07b0">https://github.com/apache/struts/commit/1d92b07b0</a></li>
-<li><a href="https://github.com/apache/struts/releases/tag/STRUTS_6_13_0">https://github.com/apache/struts/releases/tag/STRUTS_6_13_0</a></li>
-<li><a href="https://github.com/apache/struts/releases/tag/STRUTS_7_5_0">https://github.com/apache/struts/releases/tag/STRUTS_7_5_0</a></li>
-<li><a href="https://issues.apache.org/jira/browse/WW-5753">https://issues.apache.org/jira/browse/WW-5753</a></li>
-<li><a href="https://github.com/advisories/GHSA-482h-9v2m-w23f">https://github.com/advisories/GHSA-482h-9v2m-w23f</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-482h-9v2m-w23f</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-11-30T12:30:28.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[org.apache.struts:struts2-json-plugin] Apache Struts: Information disclosure via shared serialization state in JSON plugin]]></title>
-        <id>https://github.com/advisories/GHSA-87hf-473v-8h9c</id>
-        <link href="https://github.com/advisories/GHSA-87hf-473v-8h9c"/>
-        <updated>2026-12-09T23:05:26.000Z</updated>
-        <content type="html"><![CDATA[<p>Exposure of data element to wrong session vulnerability in the JSON plugin of Apache Struts. Per-response serialization state could be shared across concurrent requests, allowing response content associated with one request to become observable in another. Only the SMD / JSON-RPC handling of the JSON interceptor is affected, which is not enabled by default; applications using the json result type are not affected.</p>
-<p>This issue affects Apache Struts: 7.2.1.</p>
-<p>Users are recommended to upgrade to version 7.3.0, which fixes the issue.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-73632">https://nvd.nist.gov/vuln/detail/CVE-2026-73632</a></li>
-<li><a href="https://cwiki.apache.org/confluence/display/WW/S2-071">https://cwiki.apache.org/confluence/display/WW/S2-071</a></li>
-<li><a href="https://github.com/apache/struts/commit/18955b98a">https://github.com/apache/struts/commit/18955b98a</a></li>
-<li><a href="https://github.com/apache/struts/releases/tag/STRUTS_7_3_0">https://github.com/apache/struts/releases/tag/STRUTS_7_3_0</a></li>
-<li><a href="https://issues.apache.org/jira/browse/WW-5644">https://issues.apache.org/jira/browse/WW-5644</a></li>
-<li><a href="https://github.com/advisories/GHSA-87hf-473v-8h9c">https://github.com/advisories/GHSA-87hf-473v-8h9c</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-87hf-473v-8h9c</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-08-15T12:30:19.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[org.apache.struts:struts2-json-plugin] Apache Struts: Information disclosure via shared parsing state in JSON plugin]]></title>
-        <id>https://github.com/advisories/GHSA-gvf6-rf7m-9h3g</id>
-        <link href="https://github.com/advisories/GHSA-gvf6-rf7m-9h3g"/>
-        <updated>2026-12-09T23:05:15.000Z</updated>
-        <content type="html"><![CDATA[<p>Exposure of data element to wrong session vulnerability in the JSON plugin of Apache Struts. Per-request parsing state could be shared across concurrent requests, allowing data associated with one request to become observable in another, and configured parsing limits not to be enforced as intended. Populating actions from a JSON request body is not enabled by default; applications that do not use the JSON plugin are not affected.</p>
-<p>This issue affects Apache Struts: 7.2.1.</p>
-<p>Users are recommended to upgrade to version 7.3.0, which fixes the issue.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-73631">https://nvd.nist.gov/vuln/detail/CVE-2026-73631</a></li>
-<li><a href="https://cwiki.apache.org/confluence/display/WW/S2-070">https://cwiki.apache.org/confluence/display/WW/S2-070</a></li>
-<li><a href="https://github.com/apache/struts/commit/75a285a10">https://github.com/apache/struts/commit/75a285a10</a></li>
-<li><a href="https://github.com/apache/struts/releases/tag/STRUTS_7_3_0">https://github.com/apache/struts/releases/tag/STRUTS_7_3_0</a></li>
-<li><a href="https://issues.apache.org/jira/browse/WW-5643">https://issues.apache.org/jira/browse/WW-5643</a></li>
-<li><a href="https://github.com/advisories/GHSA-gvf6-rf7m-9h3g">https://github.com/advisories/GHSA-gvf6-rf7m-9h3g</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-gvf6-rf7m-9h3g</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-08-15T12:30:19.000Z</published>
     </entry>
 </feed>
