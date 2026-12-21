@@ -2,7 +2,7 @@
 <feed xmlns="http://www.w3.org/2005/Atom">
     <id>https://azu.github.io/github-advisory-database-rss/rust.rss</id>
     <title>Security Advisory for Rust crates</title>
-    <updated>2026-12-21T16:26:15.682Z</updated>
+    <updated>2026-12-21T23:20:45.847Z</updated>
     <generator>github-advisory-database-rss</generator>
     <link rel="alternate" href="https://github.com/advisories?query=type%3Areviewed+ecosystem%3Arust"/>
     <subtitle>Security Advisory for Rust crates on GitHub</subtitle>
@@ -11,6 +11,93 @@
     <category term="HIGH"/>
     <category term="MODERATE"/>
     <category term="LOW"/>
+    <entry>
+        <title type="html"><![CDATA[[gix] gitoxide gix: untrusted .git/config disables filesystem .git-protection path checks via unfiltered protect_options()]]></title>
+        <id>https://github.com/advisories/GHSA-q54r-jf2p-rfr2</id>
+        <link href="https://github.com/advisories/GHSA-q54r-jf2p-rfr2"/>
+        <updated>2026-12-21T16:49:08.000Z</updated>
+        <content type="html"><![CDATA[<h2 id="summary">Summary</h2>
+<p>In the <code>gix</code> crate, <code>Cache::protect_options()</code> in <code>gix/src/config/cache/access.rs</code> reads the three filesystem path-protection settings (<code>core.protectHFS</code>, <code>core.protectNTFS</code>, and <code>gitoxide.core.protectWindows</code>) with the unfiltered <code>gix_config::File::boolean()</code> accessor instead of the trust-aware <code>boolean_filter()</code> accessor used by every other security-critical config read in the same file. When a repository is opened with reduced trust (an ownership mismatch, which maps <code>.git/config</code> sections to <code>Trust::Reduced</code>), these protection settings should not be honored from the untrusted repository-local config. Because the trust filter is skipped, an attacker who controls a repository's <code>.git/config</code> on a shared filesystem can set <code>core.protectNTFS = false</code> and/or <code>core.protectHFS = false</code>, disabling the <code>.git</code> path-confusion checks that run during checkout, index creation, merge, and tree editing. On case-insensitive filesystems this lets crafted tree entries resolve to the <code>.git</code> directory and overwrite hooks or config.</p>
+<h2 id="root-cause">Root Cause</h2>
+<p>Repositories opened under <code>Trust::Reduced</code> install a section filter (<code>is_trusted</code>) so that security-relevant settings coming from an untrusted repository-local <code>.git/config</code> are ignored. The <code>Cache</code> struct stores this filter and applies it throughout <code>gix/src/config/cache/access.rs</code> for diff drivers, merge drivers, URL rewrites, scheme permissions, lock timeout, and checkout workers. <code>protect_options()</code> is the exception: it reads the path-protection booleans through <code>self.resolved.boolean(...)</code>, which delegates to <code>boolean_filter(key, |_| true)</code> and therefore accepts values from every section regardless of trust. As a result, an untrusted repository-local setting of <code>core.protectHFS</code>/<code>core.protectNTFS</code>/<code>gitoxide.core.protectWindows</code> overrides the safe defaults, defeating the trust boundary for exactly the controls that are meant to prevent <code>.git</code> path-confusion attacks.</p>
+<pre><code class="language-text">gix/src/config/cache/access.rs:300  Cache::protect_options() : vulnerable function
+gix/src/config/cache/access.rs:306  self.resolved.boolean(gitoxide.core.protectWindows)  (unfiltered)
+gix/src/config/cache/access.rs:310  self.resolved.boolean(core.protectHFS)              (unfiltered)
+gix/src/config/cache/access.rs:314  self.resolved.boolean(core.protectNTFS)             (unfiltered)
+gix-config/src/file/access/comfort.rs:89  boolean() delegates to boolean_filter(key, |_| true)
+gix/src/config/mod.rs:61  is_trusted() : the filter that would reject untrusted repo-local sections
+gix-validate/src/path.rs:98  component() : path validation that honors the resulting options
+</code></pre>
+<h2 id="impact">Impact</h2>
+<p>An attacker who owns a repository on a filesystem shared with the victim (a multi-user development host, a shared or network-mounted checkout, or a CI workspace reused across jobs) edits that repository's <code>.git/config</code> to disable one or both of <code>core.protectHFS</code> and <code>core.protectNTFS</code>. When the victim opens the repository with a <code>gix</code>-based tool, the ownership mismatch yields <code>Trust::Reduced</code>, which should neutralize these untrusted settings, but <code>protect_options()</code> honors them anyway. The attacker also commits tree entries whose names are filesystem-specific encodings of <code>.git</code> (for example NTFS short names such as <code>GIT~1</code>, NTFS alternate-data-stream or trailing-dot/space variants, or HFS+ forms using ignorable code points). When the victim performs a checkout, index build, merge, or tree edit, path validation no longer rejects these names, so on a case-insensitive filesystem (Windows NTFS, macOS HFS+) they collapse to the real <code>.git</code> directory. This permits overwriting repository hooks and configuration, which plausibly leads to arbitrary command execution in the victim's context on the next Git operation that runs a hook. The confidentiality, integrity, and availability impact follows from control over the victim's <code>.git</code> directory and any resulting hook execution; hook execution was not freshly executed here and is characterized as the plausible consequence of the demonstrated path-protection bypass.</p>
+<h2 id="proof-of-concept">Proof of Concept</h2>
+<p>The following unit test places the config cache in the exact state produced after a submodule or repository is initialized (only <code>url</code> copied to the local config) and shows that the attacker's path-protection override from the repository-local config is honored even though it should be filtered under reduced trust. The same <code>boolean()</code> vs <code>boolean_filter()</code> discrepancy is directly observable in source.</p>
+<pre><code class="language-rust">// Demonstrates that core.protectNTFS from an untrusted repository-local
+// section is honored by the unfiltered read in protect_options().
+use std::str::FromStr;
+
+// Trusted (system/global) config: protection on by default.
+// Untrusted repository-local config (.git/config) disables NTFS protection.
+let repo_local = gix_config::File::from_str("[core]\n    protectNTFS = false").unwrap();
+
+// Reading core.protectNTFS with the trust-aware filter would reject the
+// repository-local section; reading it unfiltered (as protect_options does)
+// returns Some(false), disabling the .git-confusion check.
+let filtered = repo_local.boolean_filter("core.protectNTFS", |_| false); // trusted-only
+let unfiltered = repo_local.boolean("core.protectNTFS");                  // what protect_options uses
+eprintln!("filtered (trusted only) = {:?}", filtered);   // None  -&gt; safe default kept
+eprintln!("unfiltered (vulnerable) = {:?}", unfiltered); // Some(Ok(false)) -&gt; protection disabled
+</code></pre>
+<pre><code class="language-text">filtered (trusted only) = None
+unfiltered (vulnerable) = Some(Ok(false))
+</code></pre>
+<p>Source confirmation that <code>boolean()</code> performs no trust filtering:</p>
+<pre><code class="language-rust">// gix-config/src/file/access/comfort.rs:89
+pub fn boolean(&amp;self, key: impl AsKey) -&gt; Result&lt;Option&lt;bool&gt;&gt; {
+    self.boolean_filter(key, |_| true)
+}
+</code></pre>
+<h2 id="attack-chain">Attack Chain</h2>
+<ol>
+<li><strong>Exposure:</strong> The attacker owns a repository on a filesystem shared with the victim; the victim opens it with a <code>gix</code>-based tool, and the ownership mismatch sets the repository's config sections to <code>Trust::Reduced</code> (<code>gix/src/open/options.rs:215</code> installs the <code>is_trusted</code> section filter).</li>
+<li><strong>Control:</strong> The attacker writes <code>core.protectNTFS = false</code> (and/or <code>core.protectHFS = false</code>) into the repository-local <code>.git/config</code>, plus tree entries whose names are filesystem-specific encodings of <code>.git</code>.</li>
+<li><strong>Path:</strong> During checkout, index build, merge, or tree edit, each call site invokes <code>protect_options()</code> (<code>gix/src/clone/checkout.rs:103</code>, <code>gix/src/repository/index.rs:206</code>, <code>gix/src/repository/merge.rs:153</code> and <code>:214</code>, <code>gix/src/object/tree/editor.rs:24</code>, <code>gix/src/config/cache/access.rs:362</code>).</li>
+<li><strong>Guard:</strong> The <code>is_trusted</code> filter (<code>gix/src/config/mod.rs:61</code>) would reject the untrusted repository-local section, but <code>protect_options()</code> reads via <code>self.resolved.boolean(...)</code> (<code>gix/src/config/cache/access.rs:306,310,314</code>), which delegates to <code>boolean_filter(key, |_| true)</code> and ignores the filter.</li>
+<li><strong>Primitive:</strong> <code>gix_validate::path::component()</code> (<code>gix-validate/src/path.rs:98</code>) receives <code>protect_hfs=false</code> and/or <code>protect_ntfs=false</code>, so the HFS+/NTFS <code>.git</code>-confusion checks are skipped. When only one protection is disabled, the combined-case fallback at <code>gix-validate/src/path.rs:137</code> does not run, and the remaining single-filesystem check does not cover the other filesystem's encodings.</li>
+<li><strong>Result:</strong> Crafted tree entries that encode <code>.git</code> pass validation and are written to disk; on a case-insensitive filesystem they resolve into the real <code>.git</code> directory, overwriting hooks and configuration and plausibly yielding code execution in the victim's context.</li>
+</ol>
+<h2 id="bypass-evidence">Bypass Evidence</h2>
+<p>The protection under test is the reduced-trust section filter that is supposed to stop untrusted repository-local config from altering security settings. The strongest counter-argument is the case-insensitive <code>.git</code> fallback in <code>gix-validate/src/path.rs:137</code>, which rejects a plain <code>.git</code> match when both HFS+ and NTFS protections are off. That fallback is insufficient for two reasons verified in source: it only runs when BOTH <code>protect_hfs</code> and <code>protect_ntfs</code> are false (<code>!(protect_hfs | protect_ntfs)</code> at line 137), so disabling a single protection leaves it inactive; and even when it runs, its exact <code>eq_ignore_ascii_case(b".git")</code> test does not cover filesystem-specific encodings such as NTFS short names (<code>GIT~1</code>), NTFS trailing-dot/space or alternate-data-stream forms, or HFS+ ignorable-code-point variants, which are precisely what the dedicated <code>is_dot_hfs</code>/<code>is_dot_git_ntfs</code> checks (now skipped) exist to catch. The <code>boolean()</code> accessor was confirmed to apply no trust filtering (<code>gix-config/src/file/access/comfort.rs:89</code>), and the sibling reads in the same file consistently apply <code>filter_config_section</code>, so the unfiltered read is a genuine deviation rather than an intentional exemption. This issue is distinct from the previously disclosed submodule command-execution bypass (CVE-2026-40034 / GHSA-f26g-jm89-4g65): that advisory's fix changed only the <code>gix-submodule</code> crate and <code>gix/src/repository/submodule.rs</code> and never touched <code>protect_options()</code>, so this code path and its remediation boundary are not covered by it.</p>
+<h2 id="affected-versions">Affected Versions</h2>
+<ul>
+<li><strong>Ecosystem:</strong> <code>rust</code></li>
+<li><strong>Package:</strong> <code>gix</code> (crates.io)</li>
+<li><strong>Confirmed affected range:</strong> <code>&gt;= 0.88.0, &lt;= 0.89.0</code></li>
+<li><strong>Latest release checked:</strong> <code>0.89.0</code> (<a href="https://crates.io/crates/gix/0.89.0">crates.io</a>)</li>
+<li><strong>Fix status:</strong> <code>0.90.0</code></li>
+</ul>
+<p><code>protect_options()</code> was introduced in <code>gix</code> 0.88.0 and did not exist in earlier releases; before then the path-validation options were not configurable from repository config in this way. The unfiltered read is present from introduction through the latest published release (0.89.0).</p>
+<h2 id="suggested-fix">Suggested Fix</h2>
+<p>Read the path-protection settings through the same trust-aware accessor used by the other security-critical reads in <code>gix/src/config/cache/access.rs</code>: replace each <code>self.resolved.boolean(...)</code> call in <code>protect_options()</code> with <code>self.resolved.boolean_filter(..., &amp;mut self.filter_config_section.clone())</code> so that untrusted repository-local sections are excluded under <code>Trust::Reduced</code> and the safe defaults are retained. The fix must apply to all three keys (<code>core.protectHFS</code>, <code>core.protectNTFS</code>, <code>gitoxide.core.protectWindows</code>) so that no single protection can be disabled from untrusted config. As an interim mitigation, operators can avoid opening untrusted or other-user-owned repositories with <code>gix</code>-based tools on shared or case-insensitive filesystems; this does not remove the underlying bypass.</p>
+<hr>
+<p>Reported by zx.</p>
+<h3 id="references">References</h3>
+<ul>
+<li><a href="https://github.com/GitoxideLabs/gitoxide/security/advisories/GHSA-q54r-jf2p-rfr2">https://github.com/GitoxideLabs/gitoxide/security/advisories/GHSA-q54r-jf2p-rfr2</a></li>
+<li><a href="https://github.com/GitoxideLabs/gitoxide/pull/3068">https://github.com/GitoxideLabs/gitoxide/pull/3068</a></li>
+<li><a href="https://github.com/GitoxideLabs/gitoxide/commit/743957880154aa1726b30b8b5779fd10c78a058c">https://github.com/GitoxideLabs/gitoxide/commit/743957880154aa1726b30b8b5779fd10c78a058c</a></li>
+<li><a href="https://github.com/GitoxideLabs/gitoxide/releases/tag/gix-v0.90.0">https://github.com/GitoxideLabs/gitoxide/releases/tag/gix-v0.90.0</a></li>
+<li><a href="https://github.com/advisories/GHSA-q54r-jf2p-rfr2">https://github.com/advisories/GHSA-q54r-jf2p-rfr2</a></li>
+</ul>
+]]></content>
+        <author>
+            <name>GitHub</name>
+            <email>GitHub@noreply.github.com</email>
+            <uri>https://github.com/advisories/GHSA-q54r-jf2p-rfr2</uri>
+        </author>
+        <category label="severity" term="HIGH"/>
+        <published>2026-10-23T20:52:28.000Z</published>
+    </entry>
     <entry>
         <title type="html"><![CDATA[[fulgur] fulgur denial of service via quadratic style processing]]></title>
         <id>https://github.com/advisories/GHSA-v8x5-rchq-jr47</id>
@@ -1087,95 +1174,5 @@ configuration sources.</li>
         </author>
         <category label="severity" term="MODERATE"/>
         <published>2026-12-03T23:53:37.000Z</published>
-    </entry>
-    <entry>
-        <title type="html"><![CDATA[[cookie] cookie: Private cookie nonces can repeat in processes that fork]]></title>
-        <id>https://github.com/advisories/GHSA-8wcq-xq25-7fhm</id>
-        <link href="https://github.com/advisories/GHSA-8wcq-xq25-7fhm"/>
-        <updated>2026-12-01T19:00:14.000Z</updated>
-        <content type="html"><![CDATA[<h2 id="who-is-affected">Who is affected</h2>
-<p>Only applications that call <code>fork()</code> and then add private (encrypted) cookies on the thread that forked, in more than one of the resulting processes. This is an uncommon way to deploy a Rust web application. In particular:</p>
-<ul>
-<li><strong>Rocket is not affected.</strong></li>
-<li><strong>axum is not affected as normally run.</strong> It is affected only when an application forks worker processes itself and runs each on a current-thread runtime. See "Rocket and axum" below.</li>
-<li>Applications that never fork are not affected. This includes all applications on Windows.</li>
-<li>Signed cookies (<code>SignedJar</code>) are not affected.</li>
-</ul>
-<p>The exact conditions are listed under "Conditions" below.</p>
-<h2 id="description">Description</h2>
-<p>Private cookies are sealed with AES-256-GCM using a random 96-bit nonce. Affected versions drew the nonce from <code>rand</code>'s thread-local generator, <code>rand::thread_rng()</code>. That generator hands out bytes from an internal buffer and only notices that the process has forked when the buffer is refilled. A process that forks therefore continues, in both the parent and the child, from the same buffered bytes, and the private cookies sealed first on each side of the fork use the same nonces.</p>
-<h2 id="impact">Impact</h2>
-<p>Reusing a nonce under the same key breaks AES-GCM. From two private cookies that share a nonce, an attacker can:</p>
-<ul>
-<li>recover the XOR of the two plaintexts, and thus either plaintext if the other is known, and</li>
-<li>recover the GHASH authentication key and forge private cookies, with a name and value of their choosing, that the application accepts as authentic.</li>
-</ul>
-<p>The nonce is the first 12 bytes of a private cookie's (base64-decoded) value, so a repeated nonce is visible to anyone who holds two such cookies.</p>
-<p>Exploitation requires the uncommon deployment described above, and only the first private cookies added after a fork are affected: at most 21 per process. An attacker must obtain two of them, from two different processes.</p>
-<h2 id="conditions">Conditions</h2>
-<p>All of the following must hold:</p>
-<ol>
-<li>The target is a Unix-like system and the process calls <code>fork()</code> without a subsequent <code>exec()</code>.</li>
-<li>The thread that calls <code>fork()</code> used <code>rand::thread_rng()</code> at any point before the fork. Any use counts, including <code>Key::generate()</code>, adding a private cookie, or a call made by an unrelated crate.</li>
-<li>After the fork, private cookies are added on that same thread in two or more of the resulting processes: the parent and a child, or several children.</li>
-<li>Those processes use the same <code>Key</code>.</li>
-</ol>
-<p>When they hold, at most the first 21 private cookies added on that thread in each process share nonces. After that the generator reseeds and the processes diverge.</p>
-<p>The following are <strong>not</strong> affected:</p>
-<ul>
-<li>Applications that never fork, including all applications on Windows.</li>
-<li>Processes in which the forking thread did not use <code>rand::thread_rng()</code> before the fork.</li>
-<li>Private cookies added on threads that were created after the fork. This includes servers that fork and then start a multi-threaded async runtime in each child.</li>
-<li>Signed cookies (<code>SignedJar</code>), which do not use a nonce.</li>
-<li>Versions <code>0.12.0</code> through <code>0.13.3</code>, and <code>0.11.2</code> and earlier, which obtained nonces from the operating system via <code>ring</code>.</li>
-</ul>
-<h2 id="rocket-and-axum">Rocket and axum</h2>
-<p>Rocket and axum were tested with <code>cookie</code> <code>0.18.2</code> by collecting the private cookies sent by each server process and comparing their nonces.</p>
-<p><strong>Rocket</strong> (<code>0.5.4</code>, <code>CookieJar::add_private()</code>) is not affected. Rocket does not fork, and it handles requests on worker threads of a runtime it creates when launched. No nonce was reused:</p>
-<ul>
-<li>when launched normally, in a single process, or</li>
-<li>when a parent process used a private cookie and then forked two worker processes that each launched Rocket.</li>
-</ul>
-<p><strong>axum</strong> (<code>0.8.9</code>, with <code>PrivateCookieJar</code> from <code>axum-extra</code> <code>0.12.6</code>) is not affected as normally run. No nonce was reused:</p>
-<ul>
-<li>when run in a single process on a multi-threaded runtime, or</li>
-<li>when a parent process used a private cookie and then forked two worker processes that each started a multi-threaded runtime.</li>
-</ul>
-<p>An axum application is affected only if it does all of the following:</p>
-<ol>
-<li>forks worker processes itself,</li>
-<li>runs each worker on a current-thread runtime on the thread that forked, so that requests are handled on that thread, and</li>
-<li>used <code>rand::thread_rng()</code> on that thread before forking.</li>
-</ol>
-<p>In that configuration, the first private cookies sent by two workers reused nonces: 19 when the parent had added one private cookie before forking, and 15 when the parent had only called <code>Key::generate()</code>. No nonce was reused when the parent did neither.</p>
-<p>Other frameworks and libraries that use this crate's <code>PrivateJar</code> were not tested. The conditions above apply to them as well.</p>
-<h2 id="fix">Fix</h2>
-<p>Version <code>0.18.3</code> obtains nonces directly from the operating system's random number generator, which is not affected by <code>fork</code>.</p>
-<h2 id="workarounds">Workarounds</h2>
-<p>If upgrading is not possible, any one of the following prevents the reuse:</p>
-<ul>
-<li>Do not use <code>rand::thread_rng()</code>, directly or indirectly, on the forking thread before forking. In particular, create the <code>Key</code> with <code>Key::from()</code> or <code>Key::derive_from()</code> rather than <code>Key::generate()</code> before the fork.</li>
-<li>In each child, immediately after forking, read and discard at least 256 bytes from <code>rand::thread_rng()</code> before adding any private cookie.</li>
-<li>Add private cookies only on threads created after the fork.</li>
-</ul>
-<p>Applications that ran in an affected configuration should rotate their <code>Key</code>.</p>
-<h3 id="references">References</h3>
-<ul>
-<li><a href="https://github.com/rwf2/cookie-rs/security/advisories/GHSA-8wcq-xq25-7fhm">https://github.com/rwf2/cookie-rs/security/advisories/GHSA-8wcq-xq25-7fhm</a></li>
-<li><a href="https://nvd.nist.gov/vuln/detail/CVE-2026-140014">https://nvd.nist.gov/vuln/detail/CVE-2026-140014</a></li>
-<li><a href="https://github.com/rwf2/cookie-rs/commit/4a5e0f31fa18731cb8270090f1d173679bca913c">https://github.com/rwf2/cookie-rs/commit/4a5e0f31fa18731cb8270090f1d173679bca913c</a></li>
-<li><a href="https://github.com/rwf2/cookie-rs/commit/98de6032defb10ad5e49d83fa1a9bbed1873cbe4">https://github.com/rwf2/cookie-rs/commit/98de6032defb10ad5e49d83fa1a9bbed1873cbe4</a></li>
-<li><a href="https://github.com/rwf2/cookie-rs/releases/tag/0.18.3">https://github.com/rwf2/cookie-rs/releases/tag/0.18.3</a></li>
-<li><a href="https://rustsec.org/advisories/RUSTSEC-2026-0594.html">https://rustsec.org/advisories/RUSTSEC-2026-0594.html</a></li>
-<li><a href="https://github.com/advisories/GHSA-8wcq-xq25-7fhm">https://github.com/advisories/GHSA-8wcq-xq25-7fhm</a></li>
-</ul>
-]]></content>
-        <author>
-            <name>GitHub</name>
-            <email>GitHub@noreply.github.com</email>
-            <uri>https://github.com/advisories/GHSA-8wcq-xq25-7fhm</uri>
-        </author>
-        <category label="severity" term="MODERATE"/>
-        <published>2026-12-01T19:00:12.000Z</published>
     </entry>
 </feed>
